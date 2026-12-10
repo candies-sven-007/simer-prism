@@ -31,8 +31,25 @@ class AppPaths {
         Platform.environment['APPDATA'] ??
         Directory.current.path;
     final dir = Directory('$localAppData${Platform.pathSeparator}Simer');
-    if (!dir.existsSync()) dir.createSync(recursive: true);
-    return dir;
+    try {
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      return dir;
+    } catch (_) {
+      // Android has no LOCALAPPDATA/APPDATA and the process working
+      // directory (/) is not writable, so creating <cwd>/Simer throws.
+      // Fall back to the app cache dir instead of crashing early startup
+      // (UiPrefsStore.load runs synchronously in initState; a throw there
+      // leaves the app on a white screen).
+      final fallback = Directory(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}Simer',
+      );
+      try {
+        if (!fallback.existsSync()) fallback.createSync(recursive: true);
+        return fallback;
+      } catch (_) {
+        return Directory.systemTemp;
+      }
+    }
   }
 
   static Directory get cacheDir {
