@@ -338,6 +338,9 @@ void main() {
     });
 
     test('switchEsimProfile disconnects active Vo-WiFi, clears cached AID, cold-resets card, and reloads profiles',
+        skip: !Platform.isWindows
+            ? 'requires simer_core.dll (Windows only)'
+            : false,
         () async {
       final mockTxp = _MockOmapiTransport(assignedChannel: 1);
       final plat = _RecordingPlatform(mockTxp);
