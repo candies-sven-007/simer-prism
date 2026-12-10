@@ -3,6 +3,11 @@ import 'package:flutter/material.dart';
 import 'core/models.dart';
 import 'services/cloud_presets.dart';
 import 'services/country_data.dart';
+import 'ui/prism/prism_dock.dart';
+import 'ui/prism/prism_sheets.dart';
+import 'ui/prism/prism_sidebar.dart';
+import 'ui/prism/prism_theme.dart';
+import 'ui/prism/prism_tokens.dart';
 import 'ui/simer_fluid_tab_bar.dart';
 import 'ui/simer_theme.dart';
 import 'ui/tabs/easy_euicc_tab.dart';
@@ -20,130 +25,256 @@ Future<void> main() async {
 class SimerApp extends StatefulWidget {
   final bool skipInit;
   final VoWiFiController? controller;
+  final PrismThemeController? themeController;
 
-  const SimerApp({super.key, this.skipInit = false, this.controller});
+  const SimerApp({
+    super.key,
+    this.skipInit = false,
+    this.controller,
+    this.themeController,
+  });
 
   @override
   State<SimerApp> createState() => _SimerAppState();
 }
 
-class _SimerAppState extends State<SimerApp> {
+class _SimerAppState extends State<SimerApp> with WidgetsBindingObserver {
   late final VoWiFiController _ctrl;
   late final bool _ownsController;
-  int _dockTab = 1; // 0=订阅, 1=Simer, 2=EasyEUICC, 3=工具
+  late final PrismThemeController _themeCtrl;
+  late final bool _ownsThemeController;
 
-  static const _dockItems = [
+  /// Canonical page indices: 0=订阅, 1=Simer, 2=EasyEUICC, 3=工具
+  int _activePage = 1;
+  bool _sidebarExpanded = true;
+
+  /// Mobile 3-tab floating Dock: 订阅 | Simer | 工具
+  static const _mobileDockItems = [
     SimerTabItem('订阅', SimerIconKind.dockSubs),
     SimerTabItem('Simer', SimerIconKind.dockSimer),
+    SimerTabItem('工具', SimerIconKind.dockTools),
+  ];
+  static const _mobileDockPages = [0, 1, 3];
+
+  /// Desktop 4-item collapsible Sidebar: Simer | 订阅 | EasyEUICC | 工具
+  static const _desktopSidebarItems = [
+    SimerTabItem('Simer', SimerIconKind.dockSimer),
+    SimerTabItem('订阅', SimerIconKind.dockSubs),
     SimerTabItem('EasyEUICC', SimerIconKind.dockEuicc),
     SimerTabItem('工具', SimerIconKind.dockTools),
   ];
-
-  static const _navOrder = [1, 0, 2, 3]; // Simer first in desktop sidebar
+  static const _desktopSidebarPages = [1, 0, 2, 3];
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ownsController = widget.controller == null;
     _ctrl = widget.controller ?? VoWiFiController();
+    _ownsThemeController = widget.themeController == null;
+    _themeCtrl = widget.themeController ?? PrismThemeController();
+
     if (!widget.skipInit) {
+      _themeCtrl.load();
       _ctrl.init();
     }
   }
 
   @override
+  void didChangePlatformBrightness() {
+    if (mounted && _themeCtrl.themeMode == SimerThemeMode.system) {
+      setState(() {});
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (_ownsController) {
       _ctrl.dispose();
     }
+    if (_ownsThemeController) {
+      _themeCtrl.dispose();
+    }
     super.dispose();
+  }
+
+  Future<void> _handleMobileDockSelect(BuildContext dialogContext, int dockIndex) async {
+    final targetPage = _mobileDockPages[dockIndex.clamp(0, _mobileDockPages.length - 1)];
+    if (targetPage == _activePage) return;
+
+    final isVoWiFiActive = _ctrl.voWiFiStage == VoWiFiStage.registered ||
+        _ctrl.voWiFiStage == VoWiFiStage.connecting;
+
+    // Preserve 1.3.3 Vo-WiFi active leave confirmation guard on mobile Dock
+    if (_activePage == 1 && targetPage != 1 && isVoWiFiActive) {
+      final confirm = await showPrismDialog<bool>(
+        context: dialogContext,
+        title: _ctrl.voWiFiStage == VoWiFiStage.registered
+            ? 'Vo-WiFi 正在运行'
+            : 'Vo-WiFi 正在建立连接',
+        message: '切换至其他标签页后，Vo-WiFi 会在后台继续保持运行与收发短信。确认切换吗？',
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('留在 Simer'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('继续切换'),
+          ),
+        ],
+      );
+      if (confirm != true || !mounted) return;
+    }
+
+    setState(() => _activePage = targetPage);
+  }
+
+  void _cycleColorStyle() {
+    const all = SimerColorStyle.values;
+    final next = all[(all.indexOf(_themeCtrl.style) + 1) % all.length];
+    _themeCtrl.update(style: next);
+  }
+
+  void _toggleLightDark(bool currentDark) {
+    final nextMode = currentDark ? SimerThemeMode.light : SimerThemeMode.dark;
+    _themeCtrl.update(themeMode: nextMode);
+    _ctrl.setDarkMode(!currentDark);
   }
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: _ctrl,
+      listenable: Listenable.merge([_ctrl, _themeCtrl]),
       builder: (context, _) {
-        final p = SimerPalette.of(_ctrl.darkMode);
-        return MaterialApp(
-          title: 'Simer',
-          debugShowCheckedModeBanner: false,
-          theme: ThemeData(
-            brightness: p.dark ? Brightness.dark : Brightness.light,
-            scaffoldBackgroundColor: p.bg,
-            colorSchemeSeed: p.accent,
-            useMaterial3: true,
-            fontFamily: 'Segoe UI Variable',
-            fontFamilyFallback: const ['Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'sans-serif'],
-            scrollbarTheme: ScrollbarThemeData(
-              thumbVisibility: const WidgetStatePropertyAll(false),
-              thickness: const WidgetStatePropertyAll(5.0),
-              radius: const Radius.circular(999),
-              thumbColor: WidgetStatePropertyAll(p.muted.withValues(alpha: 0.35)),
-            ),
-          ),
-          home: Scaffold(
-            backgroundColor: p.bg,
-            body: LayoutBuilder(
-              builder: (context, constraints) {
-                final isLandscape = constraints.maxWidth >= 840;
-                final pages = [
-                  SubscriptionsTab(palette: p, controller: _ctrl, isLandscape: isLandscape),
-                  SimerVoWiFiTab(
-                    controller: _ctrl,
-                    palette: p,
-                    isLandscape: isLandscape,
-                    onOpenTools: () => setState(() => _dockTab = 3),
-                  ),
-                  EasyEuiccTab(controller: _ctrl, palette: p, isLandscape: isLandscape),
-                  ToolsTab(controller: _ctrl, palette: p, isLandscape: isLandscape),
-                ];
+        final platformBrightness =
+            WidgetsBinding.instance.platformDispatcher.platformBrightness;
+        final resolvedTheme = _themeCtrl.resolve(platformBrightness);
+        final effectiveReduced = _themeCtrl.reducedMotion || _ctrl.reducedMotion;
+        final prismTheme = resolvedTheme.copyWith(reducedMotion: effectiveReduced);
+        final palette = SimerPalette.fromPrism(prismTheme);
 
-                final workspace = SimerFluidPageSwitcher(
-                  index: _dockTab,
-                  reducedMotion: _ctrl.reducedMotion,
-                  children: pages,
-                );
+        return PrismThemeScope(
+          data: prismTheme,
+          controller: _themeCtrl,
+          child: MaterialApp(
+            title: 'Simer',
+            debugShowCheckedModeBanner: false,
+            theme: prismTheme.toMaterialTheme(),
+            home: PrismThemeCrossFade(
+              themeKey: prismTheme,
+              reducedMotion: effectiveReduced,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final size = constraints.biggest;
+                  final isMobile = size.width < PrismTokens.mobileBreakpoint;
 
-                if (isLandscape) {
-                  return Row(
-                    children: [
-                      _buildSidebar(p),
-                      Container(width: 1, color: p.divider),
-                      Expanded(child: workspace),
-                    ],
-                  );
-                }
+                  // If resized into mobile while viewing EasyEUICC, normalize back to Tools
+                  final effectivePage =
+                      (isMobile && _activePage == 2) ? 3 : _activePage;
 
-                // Compact / narrow window fallback
-                return Stack(
-                  children: [
-                    workspace,
-                    Positioned(
-                      left: 16,
-                      right: 16,
-                      bottom: 14,
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 440),
-                          child: SimerFluidTabBar(
-                            items: _dockItems,
-                            selectedIndex: _dockTab,
-                            onSelected: (i) => setState(() => _dockTab = i),
-                            palette: p,
-                            height: 60,
-                            reducedMotion: _ctrl.reducedMotion,
-                            statusDotIndex: 1,
-                            voWiFiStage: _ctrl.voWiFiStage,
-                            badgeIndex: 1,
-                            badgeCount: _ctrl.unreadSmsCount,
-                          ),
-                        ),
-                      ),
+                  final pages = [
+                    SubscriptionsTab(
+                      palette: palette,
+                      controller: _ctrl,
+                      isLandscape: !isMobile,
                     ),
-                  ],
-                );
-              },
+                    SimerVoWiFiTab(
+                      controller: _ctrl,
+                      palette: palette,
+                      isLandscape: !isMobile,
+                      onOpenTools: () => setState(() => _activePage = 3),
+                    ),
+                    EasyEuiccTab(
+                      controller: _ctrl,
+                      palette: palette,
+                      isLandscape: !isMobile,
+                    ),
+                    ToolsTab(
+                      controller: _ctrl,
+                      palette: palette,
+                      isLandscape: !isMobile,
+                    ),
+                  ];
+
+                  final workspace = SimerFluidPageSwitcher(
+                    index: effectivePage,
+                    reducedMotion: effectiveReduced,
+                    children: pages,
+                  );
+
+                  return PrismViewScope(
+                    size: size,
+                    isMobile: isMobile,
+                    child: Builder(
+                      builder: (shellCtx) {
+                        if (!isMobile) {
+                          final sidebarIdx = _desktopSidebarPages
+                              .indexOf(_activePage)
+                              .clamp(0, _desktopSidebarItems.length - 1);
+                          return Scaffold(
+                            backgroundColor: prismTheme.colors.surface,
+                            body: Row(
+                              children: [
+                                PrismNavigationSidebar(
+                                  items: _desktopSidebarItems,
+                                  selectedIndex: sidebarIdx,
+                                  expanded: _sidebarExpanded,
+                                  onSelect: (i) => setState(
+                                    () => _activePage = _desktopSidebarPages[i],
+                                  ),
+                                  onToggleExpanded: () => setState(
+                                    () => _sidebarExpanded = !_sidebarExpanded,
+                                  ),
+                                  header: _buildSidebarBrandHeader(prismTheme),
+                                  footer: _buildSidebarFooter(prismTheme, palette),
+                                  statusDotIndex: 0,
+                                  vowifiStage: _ctrl.voWiFiStage,
+                                  badgeIndex: 0,
+                                  badgeCount: _ctrl.unreadSmsCount,
+                                  reducedMotion: effectiveReduced,
+                                ),
+                                Expanded(child: workspace),
+                              ],
+                            ),
+                          );
+                        }
+
+                        // Mobile (< 600dp): 3-tab floating Liquid Glass Dock
+                        final dockIdx = _mobileDockPages
+                            .indexOf(effectivePage)
+                            .clamp(0, _mobileDockItems.length - 1);
+                        final bottomInset = MediaQuery.paddingOf(shellCtx).bottom;
+
+                        return Scaffold(
+                          backgroundColor: prismTheme.colors.surface,
+                          body: Stack(
+                            children: [
+                              workspace,
+                              Positioned(
+                                left: 16,
+                                right: 16,
+                                bottom: 10 + bottomInset,
+                                child: PrismNavigationDock(
+                                  items: _mobileDockItems,
+                                  selectedIndex: dockIdx,
+                                  onSelect: (i) => _handleMobileDockSelect(shellCtx, i),
+                                  vowifiStage: _ctrl.voWiFiStage,
+                                  reducedMotion: effectiveReduced,
+                                  statusDotIndex: 1,
+                                  badgeIndex: 1,
+                                  badgeCount: _ctrl.unreadSmsCount,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  );
+                },
+              ),
             ),
           ),
         );
@@ -151,134 +282,259 @@ class _SimerAppState extends State<SimerApp> {
     );
   }
 
-  Widget _buildSidebar(SimerPalette p) {
-    final c = _ctrl;
-    final railItems = [for (final idx in _navOrder) _dockItems[idx]];
-    final selectedRailIdx = _navOrder.indexOf(_dockTab).clamp(0, railItems.length - 1);
-    final simerRailIdx = _navOrder.indexOf(1);
+  Widget _buildSidebarBrandHeader(PrismThemeData theme) {
+    final c = theme.colors;
+    return Row(
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Image.asset(
+            'assets/icons/simer_icon.png',
+            width: 28,
+            height: 28,
+            errorBuilder: (_, __, ___) => Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                color: c.primarySoft,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Icon(Icons.sim_card_rounded, size: 17, color: c.primary),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            'Simer',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: c.onSurface,
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.3,
+            ),
+          ),
+        ),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+          decoration: BoxDecoration(
+            color: c.surfaceCard,
+            borderRadius: BorderRadius.circular(PrismCorner.pill),
+            border: Border.all(color: c.outline, width: PrismTokens.hairlineWidth),
+          ),
+          child: Text(
+            '0.2.0',
+            style: TextStyle(
+              color: c.onSurfaceSub,
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 
+  Widget _buildSidebarFooter(PrismThemeData theme, SimerPalette p) {
+    final c = _ctrl;
+    final colors = theme.colors;
     final hasReader = c.selectedReader.isNotEmpty;
-    final statusDotColor = hasReader ? p.green : p.muted;
+    final statusDotColor = hasReader ? colors.success : colors.onSurfaceMuted;
     final statusSummary = c.chipInfo != null
         ? '${c.chipBrandName} · ${CloudPresetsService.lastSourceLabel}'
-        : (hasReader ? '读卡器已连接 · ${CloudPresetsService.lastSourceLabel}' : CloudPresetsService.lastSourceLabel);
+        : (hasReader
+            ? '读卡器已连接 · ${CloudPresetsService.lastSourceLabel}'
+            : CloudPresetsService.lastSourceLabel);
 
-    return Container(
-      width: 226,
-      color: p.sidebarBg,
-      padding: const EdgeInsets.fromLTRB(14, 18, 14, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Brand Header
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-            child: Row(
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: Image.asset('assets/icons/simer_icon.png', width: 30, height: 30),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Simer',
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: p.text,
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -0.3,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isCompact = constraints.maxWidth < 130.0;
+
+        if (isCompact) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Tooltip(
+                message: statusSummary,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(PrismCorner.sm),
+                  onTap: () async {
+                    await c.refreshReaders();
+                    if (c.selectedReader.isNotEmpty) await c.loadCardAndProfiles();
+                  },
+                  child: Container(
+                    width: 36,
+                    height: 36,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: colors.surfaceCard,
+                      borderRadius: BorderRadius.circular(PrismCorner.sm),
+                      border: Border.all(color: colors.outline, width: PrismTokens.hairlineWidth),
+                    ),
+                    child: Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(shape: BoxShape.circle, color: statusDotColor),
                     ),
                   ),
                 ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-                  decoration: BoxDecoration(color: p.card, borderRadius: BorderRadius.circular(999)),
-                  child: Text('0.1.0', style: TextStyle(color: p.sub, fontSize: 11, fontWeight: FontWeight.w600)),
+              ),
+              const SizedBox(height: 8),
+              Tooltip(
+                message: '切换主题风格 (${_themeCtrl.style.label})',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(PrismCorner.sm),
+                  onTap: _cycleColorStyle,
+                  child: Container(
+                    width: 36,
+                    height: 36,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: colors.surfaceCard,
+                      borderRadius: BorderRadius.circular(PrismCorner.sm),
+                      border: Border.all(color: colors.outline, width: PrismTokens.hairlineWidth),
+                    ),
+                    child: Icon(Icons.palette_outlined, size: 17, color: colors.primary),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Tooltip(
+                message: theme.isDark ? '切换浅色' : '切换深色',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(PrismCorner.sm),
+                  onTap: () => _toggleLightDark(theme.isDark),
+                  child: Container(
+                    width: 36,
+                    height: 36,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: colors.surfaceCard,
+                      borderRadius: BorderRadius.circular(PrismCorner.sm),
+                      border: Border.all(color: colors.outline, width: PrismTokens.hairlineWidth),
+                    ),
+                    child: Icon(
+                      theme.isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+                      size: 17,
+                      color: colors.onSurfaceSub,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
+
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Hardware & Cloud status pill
+            InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () async {
+                await c.refreshReaders();
+                if (c.selectedReader.isNotEmpty) await c.loadCardAndProfiles();
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: colors.surfaceCard,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: colors.outline, width: PrismTokens.hairlineWidth),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(shape: BoxShape.circle, color: statusDotColor),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        statusSummary,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: colors.onSurfaceSub,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    Icon(Icons.refresh_rounded, size: 14, color: colors.onSurfaceMuted),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            // Quick style + light/dark controls
+            Row(
+              children: [
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: _cycleColorStyle,
+                    child: Container(
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      decoration: BoxDecoration(
+                        color: colors.surfaceCard,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: colors.outline, width: PrismTokens.hairlineWidth),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.palette_outlined, size: 14, color: colors.primary),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              _themeCtrl.style.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: colors.onSurface,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: theme.isDark ? '切换浅色' : '切换深色',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _toggleLightDark(theme.isDark),
+                    child: Container(
+                      width: 38,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: colors.surfaceCard,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: colors.outline, width: PrismTokens.hairlineWidth),
+                      ),
+                      child: Icon(
+                        theme.isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+                        size: 16,
+                        color: colors.onSurfaceSub,
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
-          ),
-          const SizedBox(height: 18),
-
-          // Vertical Fluid Navigation Rail
-          SimerFluidSideRail(
-            items: railItems,
-            selectedIndex: selectedRailIdx,
-            onSelected: (railIdx) => setState(() => _dockTab = _navOrder[railIdx]),
-            palette: p,
-            reducedMotion: c.reducedMotion,
-            statusDotIndex: simerRailIdx,
-            voWiFiStage: c.voWiFiStage,
-            badgeIndex: simerRailIdx,
-            badgeCount: c.unreadSmsCount,
-          ),
-
-          const Spacer(),
-
-          // Compact 1-row Hardware & Cloud Status Pill (tap to refresh)
-          SimerPressable(
-            reducedMotion: c.reducedMotion,
-            onTap: () async {
-              await c.refreshReaders();
-              if (c.selectedReader.isNotEmpty) await c.loadCardAndProfiles();
-            },
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: p.card,
-                borderRadius: BorderRadius.circular(11),
-                border: Border.all(color: p.cardStroke, width: 1),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(shape: BoxShape.circle, color: statusDotColor),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      statusSummary,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: p.sub, fontSize: 11.5, fontWeight: FontWeight.w500),
-                    ),
-                  ),
-                  Icon(Icons.refresh_rounded, size: 14, color: p.muted),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          // Appearance Segmented Toggle (浅色 | 深色)
-          SimerSegmentedToggle(
-            p: p,
-            leftLabel: '浅色',
-            rightLabel: '深色',
-            leftIcon: Icons.light_mode_outlined,
-            rightIcon: Icons.dark_mode_outlined,
-            isRightSelected: c.darkMode,
-            onChanged: c.setDarkMode,
-          ),
-          const SizedBox(height: 6),
-
-          // Reduced Motion Switch Row (clean label, no cryptic icon)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: SimerSwitchRow(
-              p: p,
-              label: '减弱动态',
-              value: c.reducedMotion,
-              onChanged: c.setReducedMotion,
-            ),
-          ),
-        ],
-      ),
+          ],
+        );
+      },
     );
   }
 }

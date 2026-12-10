@@ -25,8 +25,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
-  const int winW = 1140;
-  const int winH = 740;
+  const int winW = 1180;
+  const int winH = 760;
   const int screenW = ::GetSystemMetrics(SM_CXSCREEN);
   const int screenH = ::GetSystemMetrics(SM_CYSCREEN);
   const int originX = (screenW > winW) ? (screenW - winW) / 2 : 10;

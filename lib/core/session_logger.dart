@@ -110,8 +110,15 @@ class SessionLogger {
     _emitMemoryOnlyEntry(entry);
 
     final f = _activeFile;
-    if (f != null && (!f.existsSync() || f.lengthSync() < maxFileBytes)) {
-      f.writeAsStringSync('${entry.formatLine()}\n', mode: FileMode.append, flush: true);
+    if (f != null) {
+      try {
+        if (!f.parent.existsSync()) {
+          f.parent.createSync(recursive: true);
+        }
+        if (!f.existsSync() || f.lengthSync() < maxFileBytes) {
+          f.writeAsStringSync('${entry.formatLine()}\n', mode: FileMode.append, flush: true);
+        }
+      } catch (_) {}
     }
   }
 

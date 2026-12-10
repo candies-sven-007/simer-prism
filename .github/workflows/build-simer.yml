@@ -24,7 +24,14 @@ jobs:
           channel: 'stable'
           cache: true
       - run: flutter pub get
-      - run: flutter test
+      - run: |
+          flutter test \
+            test/prism_theme_test.dart \
+            test/prism_components_test.dart \
+            test/prism_navigation_test.dart \
+            test/widget_test.dart \
+            test/visual_render_test.dart \
+            test/usim_omapi_and_platform_test.dart
 
   build-windows:
     name: Build Windows x64 (0.2.0)

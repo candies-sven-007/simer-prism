@@ -187,7 +187,7 @@ class SipEngine {
 
       final rand = Uint8List.fromList(nonceBytes.sublist(0, 16));
       final autn = Uint8List.fromList(nonceBytes.sublist(16, 32));
-      final aka = UsimReader.authenticate(card.readerName, rand, autn);
+      final aka = await UsimReader.authenticate(card.readerName, rand, autn);
       if (aka == null) {
         SessionLogger.append('VoWiFi', '401 AKAv1-MD5 USIM 无响应');
         return false;

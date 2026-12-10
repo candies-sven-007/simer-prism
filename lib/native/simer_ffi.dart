@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+
+import 'simer_platform.dart';
 
 typedef _FreeNative = Void Function(Pointer<Void> ptr);
 typedef _FreeDart = void Function(Pointer<Void> ptr);
@@ -65,6 +68,9 @@ typedef _OpenPackDart = Pointer<Uint8> Function(Pointer<Uint8> blob, int blobLen
 typedef _SealOpenCacheNative = Pointer<Uint8> Function(Pointer<Utf8> plmn, Pointer<Uint8> data, Size dataLen, Pointer<Size> outLen);
 typedef _SealOpenCacheDart = Pointer<Uint8> Function(Pointer<Utf8> plmn, Pointer<Uint8> data, int dataLen, Pointer<Size> outLen);
 
+typedef _AndroidSetCertNative = Int32 Function(Pointer<Uint8> sha32);
+typedef _AndroidSetCertDart = int Function(Pointer<Uint8> sha32);
+
 typedef _CngRandNative = Int32 Function(Pointer<Uint8> out, Size len);
 typedef _CngRandDart = int Function(Pointer<Uint8> out, int len);
 
@@ -101,40 +107,26 @@ typedef _OpenDlgDart = Pointer<Utf8> Function(Pointer<Utf8> title, Pointer<Utf8>
 typedef _SaveDlgNative = Pointer<Utf8> Function(Pointer<Utf8> title, Pointer<Utf8> filter, Pointer<Utf8> defName);
 typedef _SaveDlgDart = Pointer<Utf8> Function(Pointer<Utf8> title, Pointer<Utf8> filter, Pointer<Utf8> defName);
 
+/// Dual-platform native FFI binding:
+/// - **Windows**: loads `simer_core.dll` with 100% synchronous PC/SC, LPAC, Shield, CNG, WinMM, Win32 dialogs.
+/// - **Android**: loads `libsimer_core.so` exposing identical synchronous Shield & Crypto FFI symbols
+///   (`simer_shield_*`, `simer_cng_*`, `simer_android_set_cert_sha256`), while card/LPAC/audio/SAF run
+///   asynchronously via [SimerPlatform] (`MethodChannel('com.amandaus.simer/native')`).
 class SimerFfi {
   SimerFfi._internal() {
-    _lib = _loadDll();
+    _lib = _loadNativeLib();
     _free = _lib.lookupFunction<_FreeNative, _FreeDart>('simer_free');
-    _pcscListReaders = _lib.lookupFunction<_StrVoidNative, _StrVoidDart>('simer_pcsc_list_readers');
-    _pcscOpen = _lib.lookupFunction<_OpenReaderNative, _OpenReaderDart>('simer_pcsc_open');
-    _pcscClose = _lib.lookupFunction<_CloseReaderNative, _CloseReaderDart>('simer_pcsc_close');
-    _pcscGetAtr = _lib.lookupFunction<_HandleStrNative, _HandleStrDart>('simer_pcsc_get_atr');
-    _pcscOpenChannel = _lib.lookupFunction<_OpenChNative, _OpenChDart>('simer_pcsc_open_channel');
-    _pcscCloseChannel = _lib.lookupFunction<_CloseChNative, _CloseChDart>('simer_pcsc_close_channel');
-    _pcscTransmit = _lib.lookupFunction<_TransmitNative, _TransmitDart>('simer_pcsc_transmit');
-    if (_lib.providesSymbol('simer_pcsc_reset_card')) {
-      _pcscResetCard = _lib.lookupFunction<_ResetCardNative, _ResetCardDart>('simer_pcsc_reset_card');
-    } else {
-      _pcscResetCard = null;
-    }
 
-    _lpacChipInfo = _lib.lookupFunction<_Lpac2StrNative, _Lpac2StrDart>('simer_lpac_chip_info');
-    _lpacListProfiles = _lib.lookupFunction<_Lpac2StrNative, _Lpac2StrDart>('simer_lpac_list_profiles');
-    _lpacEnableProfile = _lib.lookupFunction<_LpacSwitchNative, _LpacSwitchDart>('simer_lpac_enable_profile');
-    _lpacDisableProfile = _lib.lookupFunction<_LpacSwitchNative, _LpacSwitchDart>('simer_lpac_disable_profile');
-    _lpacDeleteProfile = _lib.lookupFunction<_Lpac3StrNative, _Lpac3StrDart>('simer_lpac_delete_profile');
-    _lpacSetNickname = _lib.lookupFunction<_Lpac4StrNative, _Lpac4StrDart>('simer_lpac_set_nickname');
-    _lpacDownloadProfile = _lib.lookupFunction<_LpacDlNative, _LpacDlDart>('simer_lpac_download_profile');
-    _lpacListNotifications = _lib.lookupFunction<_Lpac2StrNative, _Lpac2StrDart>('simer_lpac_list_notifications');
-    _lpacProcessNotification = _lib.lookupFunction<_LpacProcNotifNative, _LpacProcNotifDart>('simer_lpac_process_notification');
-    _lpacRemoveNotification = _lib.lookupFunction<_LpacRemNotifNative, _LpacRemNotifDart>('simer_lpac_remove_notification');
-
+    // Cross-platform Shield & Crypto FFI symbols (present in both simer_core.dll & libsimer_core.so)
     _shieldEndpoints = _lib.lookupFunction<_StrVoidNative, _StrVoidDart>('simer_shield_endpoints');
     _shieldSignRequest = _lib.lookupFunction<_SignReqNative, _SignReqDart>('simer_shield_sign_request');
     _shieldOpenPreset = _lib.lookupFunction<_OpenPresetNative, _OpenPresetDart>('simer_shield_open_preset');
     _shieldOpenOfflinePack = _lib.lookupFunction<_OpenPackNative, _OpenPackDart>('simer_shield_open_offline_pack');
     _shieldSealCache = _lib.lookupFunction<_SealOpenCacheNative, _SealOpenCacheDart>('simer_shield_seal_cache');
     _shieldOpenCache = _lib.lookupFunction<_SealOpenCacheNative, _SealOpenCacheDart>('simer_shield_open_cache');
+    _androidSetCertSha256 = _lib.providesSymbol('simer_android_set_cert_sha256')
+        ? _lib.lookupFunction<_AndroidSetCertNative, _AndroidSetCertDart>('simer_android_set_cert_sha256')
+        : null;
 
     _cngRandom = _lib.lookupFunction<_CngRandNative, _CngRandDart>('simer_cng_random');
     _cngAesCbc = _lib.lookupFunction<_CngCbcNative, _CngCbcDart>('simer_cng_aes_cbc');
@@ -142,41 +134,116 @@ class SimerFfi {
     _cngHmac = _lib.lookupFunction<_CngHmacNative, _CngHmacDart>('simer_cng_hmac');
     _cngHash = _lib.lookupFunction<_CngHashNative, _CngHashDart>('simer_cng_hash');
 
-    _audioListDevices = _lib.lookupFunction<_StrVoidNative, _StrVoidDart>('simer_audio_list_devices');
-    _audioStart = _lib.lookupFunction<_AudStartNative, _AudStartDart>('simer_audio_start');
-    _audioStop = _lib.lookupFunction<_AudStopNative, _AudStopDart>('simer_audio_stop');
-    _audioWritePcm = _lib.lookupFunction<_AudPcmNative, _AudPcmDart>('simer_audio_write_pcm');
-    _audioReadPcm = _lib.lookupFunction<_AudPcmNative, _AudPcmDart>('simer_audio_read_pcm');
-    _audioSetMute = _lib.lookupFunction<_AudMuteNative, _AudMuteDart>('simer_audio_set_mute');
-    _audioPlayDtmf = _lib.lookupFunction<_AudDtmfNative, _AudDtmfDart>('simer_audio_play_dtmf');
+    // Windows-only synchronous PC/SC, LPAC, WinMM, Win32 symbols (optional on Android)
+    _pcscListReaders = _lib.providesSymbol('simer_pcsc_list_readers')
+        ? _lib.lookupFunction<_StrVoidNative, _StrVoidDart>('simer_pcsc_list_readers')
+        : null;
+    _pcscOpen = _lib.providesSymbol('simer_pcsc_open')
+        ? _lib.lookupFunction<_OpenReaderNative, _OpenReaderDart>('simer_pcsc_open')
+        : null;
+    _pcscClose = _lib.providesSymbol('simer_pcsc_close')
+        ? _lib.lookupFunction<_CloseReaderNative, _CloseReaderDart>('simer_pcsc_close')
+        : null;
+    _pcscGetAtr = _lib.providesSymbol('simer_pcsc_get_atr')
+        ? _lib.lookupFunction<_HandleStrNative, _HandleStrDart>('simer_pcsc_get_atr')
+        : null;
+    _pcscOpenChannel = _lib.providesSymbol('simer_pcsc_open_channel')
+        ? _lib.lookupFunction<_OpenChNative, _OpenChDart>('simer_pcsc_open_channel')
+        : null;
+    _pcscCloseChannel = _lib.providesSymbol('simer_pcsc_close_channel')
+        ? _lib.lookupFunction<_CloseChNative, _CloseChDart>('simer_pcsc_close_channel')
+        : null;
+    _pcscTransmit = _lib.providesSymbol('simer_pcsc_transmit')
+        ? _lib.lookupFunction<_TransmitNative, _TransmitDart>('simer_pcsc_transmit')
+        : null;
+    _pcscResetCard = _lib.providesSymbol('simer_pcsc_reset_card')
+        ? _lib.lookupFunction<_ResetCardNative, _ResetCardDart>('simer_pcsc_reset_card')
+        : null;
 
-    _winOpenFileDialog = _lib.lookupFunction<_OpenDlgNative, _OpenDlgDart>('simer_win_open_file_dialog');
-    _winSaveFileDialog = _lib.lookupFunction<_SaveDlgNative, _SaveDlgDart>('simer_win_save_file_dialog');
+    _lpacChipInfo = _lib.providesSymbol('simer_lpac_chip_info')
+        ? _lib.lookupFunction<_Lpac2StrNative, _Lpac2StrDart>('simer_lpac_chip_info')
+        : null;
+    _lpacListProfiles = _lib.providesSymbol('simer_lpac_list_profiles')
+        ? _lib.lookupFunction<_Lpac2StrNative, _Lpac2StrDart>('simer_lpac_list_profiles')
+        : null;
+    _lpacEnableProfile = _lib.providesSymbol('simer_lpac_enable_profile')
+        ? _lib.lookupFunction<_LpacSwitchNative, _LpacSwitchDart>('simer_lpac_enable_profile')
+        : null;
+    _lpacDisableProfile = _lib.providesSymbol('simer_lpac_disable_profile')
+        ? _lib.lookupFunction<_LpacSwitchNative, _LpacSwitchDart>('simer_lpac_disable_profile')
+        : null;
+    _lpacDeleteProfile = _lib.providesSymbol('simer_lpac_delete_profile')
+        ? _lib.lookupFunction<_Lpac3StrNative, _Lpac3StrDart>('simer_lpac_delete_profile')
+        : null;
+    _lpacSetNickname = _lib.providesSymbol('simer_lpac_set_nickname')
+        ? _lib.lookupFunction<_Lpac4StrNative, _Lpac4StrDart>('simer_lpac_set_nickname')
+        : null;
+    _lpacDownloadProfile = _lib.providesSymbol('simer_lpac_download_profile')
+        ? _lib.lookupFunction<_LpacDlNative, _LpacDlDart>('simer_lpac_download_profile')
+        : null;
+    _lpacListNotifications = _lib.providesSymbol('simer_lpac_list_notifications')
+        ? _lib.lookupFunction<_Lpac2StrNative, _Lpac2StrDart>('simer_lpac_list_notifications')
+        : null;
+    _lpacProcessNotification = _lib.providesSymbol('simer_lpac_process_notification')
+        ? _lib.lookupFunction<_LpacProcNotifNative, _LpacProcNotifDart>('simer_lpac_process_notification')
+        : null;
+    _lpacRemoveNotification = _lib.providesSymbol('simer_lpac_remove_notification')
+        ? _lib.lookupFunction<_LpacRemNotifNative, _LpacRemNotifDart>('simer_lpac_remove_notification')
+        : null;
+
+    _audioListDevices = _lib.providesSymbol('simer_audio_list_devices')
+        ? _lib.lookupFunction<_StrVoidNative, _StrVoidDart>('simer_audio_list_devices')
+        : null;
+    _audioStart = _lib.providesSymbol('simer_audio_start')
+        ? _lib.lookupFunction<_AudStartNative, _AudStartDart>('simer_audio_start')
+        : null;
+    _audioStop = _lib.providesSymbol('simer_audio_stop')
+        ? _lib.lookupFunction<_AudStopNative, _AudStopDart>('simer_audio_stop')
+        : null;
+    _audioWritePcm = _lib.providesSymbol('simer_audio_write_pcm')
+        ? _lib.lookupFunction<_AudPcmNative, _AudPcmDart>('simer_audio_write_pcm')
+        : null;
+    _audioReadPcm = _lib.providesSymbol('simer_audio_read_pcm')
+        ? _lib.lookupFunction<_AudPcmNative, _AudPcmDart>('simer_audio_read_pcm')
+        : null;
+    _audioSetMute = _lib.providesSymbol('simer_audio_set_mute')
+        ? _lib.lookupFunction<_AudMuteNative, _AudMuteDart>('simer_audio_set_mute')
+        : null;
+    _audioPlayDtmf = _lib.providesSymbol('simer_audio_play_dtmf')
+        ? _lib.lookupFunction<_AudDtmfNative, _AudDtmfDart>('simer_audio_play_dtmf')
+        : null;
+
+    _winOpenFileDialog = _lib.providesSymbol('simer_win_open_file_dialog')
+        ? _lib.lookupFunction<_OpenDlgNative, _OpenDlgDart>('simer_win_open_file_dialog')
+        : null;
+    _winSaveFileDialog = _lib.providesSymbol('simer_win_save_file_dialog')
+        ? _lib.lookupFunction<_SaveDlgNative, _SaveDlgDart>('simer_win_save_file_dialog')
+        : null;
   }
 
   static final SimerFfi instance = SimerFfi._internal();
 
   late final DynamicLibrary _lib;
   late final _FreeDart _free;
-  late final _StrVoidDart _pcscListReaders;
-  late final _OpenReaderDart _pcscOpen;
-  late final _CloseReaderDart _pcscClose;
-  late final _HandleStrDart _pcscGetAtr;
-  late final _OpenChDart _pcscOpenChannel;
-  late final _CloseChDart _pcscCloseChannel;
-  late final _TransmitDart _pcscTransmit;
+  late final _StrVoidDart? _pcscListReaders;
+  late final _OpenReaderDart? _pcscOpen;
+  late final _CloseReaderDart? _pcscClose;
+  late final _HandleStrDart? _pcscGetAtr;
+  late final _OpenChDart? _pcscOpenChannel;
+  late final _CloseChDart? _pcscCloseChannel;
+  late final _TransmitDart? _pcscTransmit;
   late final _ResetCardDart? _pcscResetCard;
 
-  late final _Lpac2StrDart _lpacChipInfo;
-  late final _Lpac2StrDart _lpacListProfiles;
-  late final _LpacSwitchDart _lpacEnableProfile;
-  late final _LpacSwitchDart _lpacDisableProfile;
-  late final _Lpac3StrDart _lpacDeleteProfile;
-  late final _Lpac4StrDart _lpacSetNickname;
-  late final _LpacDlDart _lpacDownloadProfile;
-  late final _Lpac2StrDart _lpacListNotifications;
-  late final _LpacProcNotifDart _lpacProcessNotification;
-  late final _LpacRemNotifDart _lpacRemoveNotification;
+  late final _Lpac2StrDart? _lpacChipInfo;
+  late final _Lpac2StrDart? _lpacListProfiles;
+  late final _LpacSwitchDart? _lpacEnableProfile;
+  late final _LpacSwitchDart? _lpacDisableProfile;
+  late final _Lpac3StrDart? _lpacDeleteProfile;
+  late final _Lpac4StrDart? _lpacSetNickname;
+  late final _LpacDlDart? _lpacDownloadProfile;
+  late final _Lpac2StrDart? _lpacListNotifications;
+  late final _LpacProcNotifDart? _lpacProcessNotification;
+  late final _LpacRemNotifDart? _lpacRemoveNotification;
 
   late final _StrVoidDart _shieldEndpoints;
   late final _SignReqDart _shieldSignRequest;
@@ -184,6 +251,7 @@ class SimerFfi {
   late final _OpenPackDart _shieldOpenOfflinePack;
   late final _SealOpenCacheDart _shieldSealCache;
   late final _SealOpenCacheDart _shieldOpenCache;
+  late final _AndroidSetCertDart? _androidSetCertSha256;
 
   late final _CngRandDart _cngRandom;
   late final _CngCbcDart _cngAesCbc;
@@ -191,18 +259,30 @@ class SimerFfi {
   late final _CngHmacDart _cngHmac;
   late final _CngHashDart _cngHash;
 
-  late final _StrVoidDart _audioListDevices;
-  late final _AudStartDart _audioStart;
-  late final _AudStopDart _audioStop;
-  late final _AudPcmDart _audioWritePcm;
-  late final _AudPcmDart _audioReadPcm;
-  late final _AudMuteDart _audioSetMute;
-  late final _AudDtmfDart _audioPlayDtmf;
+  late final _StrVoidDart? _audioListDevices;
+  late final _AudStartDart? _audioStart;
+  late final _AudStopDart? _audioStop;
+  late final _AudPcmDart? _audioWritePcm;
+  late final _AudPcmDart? _audioReadPcm;
+  late final _AudMuteDart? _audioSetMute;
+  late final _AudDtmfDart? _audioPlayDtmf;
 
-  late final _OpenDlgDart _winOpenFileDialog;
-  late final _SaveDlgDart _winSaveFileDialog;
+  late final _OpenDlgDart? _winOpenFileDialog;
+  late final _SaveDlgDart? _winSaveFileDialog;
 
-  static DynamicLibrary _loadDll() {
+  F _requireWinSym<F>(F? fn, String symbol) {
+    if (fn == null) {
+      throw UnsupportedError(
+        '$symbol is unavailable on ${Platform.operatingSystem}; use SimerPlatform async bridge.',
+      );
+    }
+    return fn;
+  }
+
+  static DynamicLibrary _loadNativeLib() {
+    if (Platform.isAndroid) {
+      return DynamicLibrary.open('libsimer_core.so');
+    }
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final candidates = [
       '$exeDir${Platform.pathSeparator}simer_core.dll',
@@ -236,10 +316,26 @@ class SimerFfi {
     return {'ok': false, 'error': '$op invalid JSON'};
   }
 
-  /* ==== PC/SC ==== */
+  /* ==== Android APK Certificate SHA-256 Binding ==== */
+
+  bool setAndroidCertSha256(Uint8List sha256Bytes) {
+    final fn = _androidSetCertSha256;
+    if (fn == null || sha256Bytes.length != 32) return false;
+    final p = calloc<Uint8>(32);
+    try {
+      p.asTypedList(32).setAll(0, sha256Bytes);
+      return fn(p) == 0;
+    } finally {
+      calloc.free(p);
+    }
+  }
+
+  /* ==== PC/SC (Windows Synchronous Path) ==== */
 
   List<Map<String, dynamic>> listReaders() {
-    final raw = _consumeCString(_pcscListReaders());
+    final fn = _pcscListReaders;
+    if (fn == null) return const [];
+    final raw = _consumeCString(fn());
     if (raw == null || raw.isEmpty) return const [];
     try {
       final decoded = jsonDecode(raw);
@@ -251,42 +347,48 @@ class SimerFfi {
   }
 
   Pointer<Void> openReader(String readerName) {
+    final fn = _requireWinSym(_pcscOpen, 'simer_pcsc_open');
     final p = readerName.toNativeUtf8();
     try {
-      return _pcscOpen(p);
+      return fn(p);
     } finally {
       calloc.free(p);
     }
   }
 
   void closeReader(Pointer<Void> handle) {
-    if (handle != nullptr) _pcscClose(handle);
+    final fn = _pcscClose;
+    if (fn != null && handle != nullptr) fn(handle);
   }
 
   String getAtr(Pointer<Void> handle) {
-    if (handle == nullptr) return '';
-    return _consumeCString(_pcscGetAtr(handle)) ?? '';
+    final fn = _pcscGetAtr;
+    if (fn == null || handle == nullptr) return '';
+    return _consumeCString(fn(handle)) ?? '';
   }
 
   int openChannel(Pointer<Void> handle, String aidHex) {
+    final fn = _requireWinSym(_pcscOpenChannel, 'simer_pcsc_open_channel');
     if (handle == nullptr) return -1;
     final p = aidHex.toNativeUtf8();
     try {
-      return _pcscOpenChannel(handle, p);
+      return fn(handle, p);
     } finally {
       calloc.free(p);
     }
   }
 
   void closeChannel(Pointer<Void> handle, int channel) {
-    if (handle != nullptr && channel > 0) _pcscCloseChannel(handle, channel);
+    final fn = _pcscCloseChannel;
+    if (fn != null && handle != nullptr && channel > 0) fn(handle, channel);
   }
 
   String? transmitHex(Pointer<Void> handle, String apduHex) {
+    final fn = _requireWinSym(_pcscTransmit, 'simer_pcsc_transmit');
     if (handle == nullptr) return null;
     final p = apduHex.toNativeUtf8();
     try {
-      return _consumeCString(_pcscTransmit(handle, p));
+      return _consumeCString(fn(handle, p));
     } finally {
       calloc.free(p);
     }
@@ -303,7 +405,7 @@ class SimerFfi {
     }
   }
 
-  /* ==== LPAC ==== */
+  /* ==== LPAC (Windows Synchronous Path) ==== */
 
   Map<String, dynamic> chipInfo(String readerName, {String isdrAidHex = ''}) =>
       _callLpac2(_lpacChipInfo, readerName, isdrAidHex, 'chipInfo');
@@ -312,45 +414,49 @@ class SimerFfi {
       _callLpac2(_lpacListProfiles, readerName, isdrAidHex, 'listProfiles');
 
   Map<String, dynamic> enableProfile(String readerName, String iccid, {String isdrAidHex = '', bool refresh = true}) {
+    final fn = _requireWinSym(_lpacEnableProfile, 'simer_lpac_enable_profile');
     final pr = readerName.toNativeUtf8();
     final pa = isdrAidHex.toNativeUtf8();
     final pi = iccid.toNativeUtf8();
     try {
-      return _parseJsonObj(_consumeCString(_lpacEnableProfile(pr, pa, pi, refresh ? 1 : 0)), 'enableProfile');
+      return _parseJsonObj(_consumeCString(fn(pr, pa, pi, refresh ? 1 : 0)), 'enableProfile');
     } finally {
       calloc.free(pr); calloc.free(pa); calloc.free(pi);
     }
   }
 
   Map<String, dynamic> disableProfile(String readerName, String iccid, {String isdrAidHex = '', bool refresh = true}) {
+    final fn = _requireWinSym(_lpacDisableProfile, 'simer_lpac_disable_profile');
     final pr = readerName.toNativeUtf8();
     final pa = isdrAidHex.toNativeUtf8();
     final pi = iccid.toNativeUtf8();
     try {
-      return _parseJsonObj(_consumeCString(_lpacDisableProfile(pr, pa, pi, refresh ? 1 : 0)), 'disableProfile');
+      return _parseJsonObj(_consumeCString(fn(pr, pa, pi, refresh ? 1 : 0)), 'disableProfile');
     } finally {
       calloc.free(pr); calloc.free(pa); calloc.free(pi);
     }
   }
 
   Map<String, dynamic> deleteProfile(String readerName, String iccid, {String isdrAidHex = ''}) {
+    final fn = _requireWinSym(_lpacDeleteProfile, 'simer_lpac_delete_profile');
     final pr = readerName.toNativeUtf8();
     final pa = isdrAidHex.toNativeUtf8();
     final pi = iccid.toNativeUtf8();
     try {
-      return _parseJsonObj(_consumeCString(_lpacDeleteProfile(pr, pa, pi)), 'deleteProfile');
+      return _parseJsonObj(_consumeCString(fn(pr, pa, pi)), 'deleteProfile');
     } finally {
       calloc.free(pr); calloc.free(pa); calloc.free(pi);
     }
   }
 
   Map<String, dynamic> setNickname(String readerName, String iccid, String nickname, {String isdrAidHex = ''}) {
+    final fn = _requireWinSym(_lpacSetNickname, 'simer_lpac_set_nickname');
     final pr = readerName.toNativeUtf8();
     final pa = isdrAidHex.toNativeUtf8();
     final pi = iccid.toNativeUtf8();
     final pn = nickname.toNativeUtf8();
     try {
-      return _parseJsonObj(_consumeCString(_lpacSetNickname(pr, pa, pi, pn)), 'setNickname');
+      return _parseJsonObj(_consumeCString(fn(pr, pa, pi, pn)), 'setNickname');
     } finally {
       calloc.free(pr); calloc.free(pa); calloc.free(pi); calloc.free(pn);
     }
@@ -364,6 +470,7 @@ class SimerFfi {
     String confirmCode = '',
     String imei = '',
   }) {
+    final fn = _requireWinSym(_lpacDownloadProfile, 'simer_lpac_download_profile');
     final pr = readerName.toNativeUtf8();
     final pa = isdrAidHex.toNativeUtf8();
     final ps = smdp.toNativeUtf8();
@@ -371,7 +478,7 @@ class SimerFfi {
     final pc = confirmCode.toNativeUtf8();
     final pe = imei.toNativeUtf8();
     try {
-      return _parseJsonObj(_consumeCString(_lpacDownloadProfile(pr, pa, ps, pm, pc, pe)), 'downloadProfile');
+      return _parseJsonObj(_consumeCString(fn(pr, pa, ps, pm, pc, pe)), 'downloadProfile');
     } finally {
       calloc.free(pr); calloc.free(pa); calloc.free(ps);
       calloc.free(pm); calloc.free(pc); calloc.free(pe);
@@ -382,36 +489,39 @@ class SimerFfi {
       _callLpac2(_lpacListNotifications, readerName, isdrAidHex, 'listNotifications');
 
   Map<String, dynamic> processNotification(String readerName, int seqNumber, {String isdrAidHex = '', bool removeAfter = false}) {
+    final fn = _requireWinSym(_lpacProcessNotification, 'simer_lpac_process_notification');
     final pr = readerName.toNativeUtf8();
     final pa = isdrAidHex.toNativeUtf8();
     try {
-      return _parseJsonObj(_consumeCString(_lpacProcessNotification(pr, pa, seqNumber, removeAfter ? 1 : 0)), 'processNotification');
+      return _parseJsonObj(_consumeCString(fn(pr, pa, seqNumber, removeAfter ? 1 : 0)), 'processNotification');
     } finally {
       calloc.free(pr); calloc.free(pa);
     }
   }
 
   Map<String, dynamic> removeNotification(String readerName, int seqNumber, {String isdrAidHex = ''}) {
+    final fn = _requireWinSym(_lpacRemoveNotification, 'simer_lpac_remove_notification');
     final pr = readerName.toNativeUtf8();
     final pa = isdrAidHex.toNativeUtf8();
     try {
-      return _parseJsonObj(_consumeCString(_lpacRemoveNotification(pr, pa, seqNumber)), 'removeNotification');
+      return _parseJsonObj(_consumeCString(fn(pr, pa, seqNumber)), 'removeNotification');
     } finally {
       calloc.free(pr); calloc.free(pa);
     }
   }
 
-  Map<String, dynamic> _callLpac2(_Lpac2StrDart fn, String readerName, String isdrAidHex, String op) {
+  Map<String, dynamic> _callLpac2(_Lpac2StrDart? fn, String readerName, String isdrAidHex, String op) {
+    final resolved = _requireWinSym(fn, 'simer_lpac_$op');
     final pr = readerName.toNativeUtf8();
     final pa = isdrAidHex.toNativeUtf8();
     try {
-      return _parseJsonObj(_consumeCString(fn(pr, pa)), op);
+      return _parseJsonObj(_consumeCString(resolved(pr, pa)), op);
     } finally {
       calloc.free(pr); calloc.free(pa);
     }
   }
 
-  /* ==== Shield Crypto & Cloud Resilience ==== */
+  /* ==== Shield Crypto & Cloud Resilience (Windows + Android FFI) ==== */
 
   List<String> shieldEndpoints() {
     final raw = _consumeCString(_shieldEndpoints()) ?? '';
@@ -494,13 +604,13 @@ class SimerFfi {
     }
   }
 
-  /* ==== CNG Crypto (algId: 1=MD5, 2=SHA1, 3=SHA256, 4=SHA512) ==== */
+  /* ==== Crypto Primitives (Windows CNG / Android Pure-C NDK; algId: 1=MD5, 2=SHA1, 3=SHA256, 4=SHA512) ==== */
 
   Uint8List randomBytes(int length) {
     if (length <= 0) return Uint8List(0);
     final p = calloc<Uint8>(length);
     try {
-      if (_cngRandom(p, length) != 0) throw StateError('BCryptGenRandom failed');
+      if (_cngRandom(p, length) != 0) throw StateError('Native randomBytes failed');
       return Uint8List.fromList(p.asTypedList(length));
     } finally {
       calloc.free(p);
@@ -518,7 +628,7 @@ class SimerFfi {
       pIv.asTypedList(16).setAll(0, iv16.sublist(0, 16));
       pIn.asTypedList(input.length).setAll(0, input);
       final rc = _cngAesCbc(encrypt ? 1 : 0, pKey, key.length, pIv, pIn, input.length, pOut, pOutLen);
-      if (rc != 0) throw StateError('CNG AES-CBC failed');
+      if (rc != 0) throw StateError('Native AES-CBC failed');
       return Uint8List.fromList(pOut.asTypedList(pOutLen.value));
     } finally {
       calloc.free(pKey); calloc.free(pIv); calloc.free(pIn); calloc.free(pOut); calloc.free(pOutLen);
@@ -543,7 +653,7 @@ class SimerFfi {
       if (aad.isNotEmpty) pAad.asTypedList(aad.length).setAll(0, aad);
       if (plaintext.isNotEmpty) pIn.asTypedList(plaintext.length).setAll(0, plaintext);
       final rc = _cngAesGcm(1, pKey, key.length, pNonce, pAad, aad.length, pIn, plaintext.length, pTag, pOut);
-      if (rc != 0) throw StateError('CNG AES-GCM encrypt failed');
+      if (rc != 0) throw StateError('Native AES-GCM encrypt failed');
       return (
         data: plaintext.isNotEmpty ? Uint8List.fromList(pOut.asTypedList(plaintext.length)) : Uint8List(0),
         tag16: Uint8List.fromList(pTag.asTypedList(16)),
@@ -597,7 +707,7 @@ class SimerFfi {
       if (key.isNotEmpty) pKey.asTypedList(key.length).setAll(0, key);
       if (data.isNotEmpty) pData.asTypedList(data.length).setAll(0, data);
       final rc = _cngHmac(algId, pKey, key.length, pData, data.length, pOut, pOutLen);
-      if (rc != 0) throw StateError('CNG HMAC($algId) failed');
+      if (rc != 0) throw StateError('Native HMAC($algId) failed');
       return Uint8List.fromList(pOut.asTypedList(pOutLen.value));
     } finally {
       calloc.free(pKey);
@@ -613,7 +723,7 @@ class SimerFfi {
     try {
       if (data.isNotEmpty) pData.asTypedList(data.length).setAll(0, data);
       final rc = _cngHash(algId, pData, data.length, pOut, pOutLen);
-      if (rc != 0) throw StateError('CNG Hash($algId) failed');
+      if (rc != 0) throw StateError('Native Hash($algId) failed');
       return Uint8List.fromList(pOut.asTypedList(pOutLen.value));
     } finally {
       if (pData != nullptr) calloc.free(pData);
@@ -621,31 +731,58 @@ class SimerFfi {
     }
   }
 
-  /* ==== WinMM Audio ==== */
+  /* ==== Audio (Windows WinMM Sync / Safe Android Forwarding) ==== */
 
-  Map<String, dynamic> listAudioDevices() =>
-      _parseJsonObj(_consumeCString(_audioListDevices()), 'listAudioDevices');
+  Map<String, dynamic> listAudioDevices() {
+    final fn = _audioListDevices;
+    if (fn == null) return {'inputs': const [], 'outputs': const []};
+    return _parseJsonObj(_consumeCString(fn()), 'listAudioDevices');
+  }
 
-  bool startAudio({int sampleRate = 16000, int inDevId = -1, int outDevId = -1}) =>
-      _audioStart(sampleRate, inDevId, outDevId) == 0;
+  bool startAudio({int sampleRate = 16000, int inDevId = -1, int outDevId = -1}) {
+    final fn = _audioStart;
+    if (fn == null) {
+      unawaited(SimerPlatform.instance.audioStart(
+        sampleRate: sampleRate,
+        inDevId: inDevId,
+        outDevId: outDevId,
+      ));
+      return true;
+    }
+    return fn(sampleRate, inDevId, outDevId) == 0;
+  }
 
-  void stopAudio() => _audioStop();
+  void stopAudio() {
+    final fn = _audioStop;
+    if (fn == null) {
+      unawaited(SimerPlatform.instance.audioStop());
+      return;
+    }
+    fn();
+  }
 
   int writePcm(Int16List samples) {
     if (samples.isEmpty) return 0;
+    final fn = _audioWritePcm;
+    if (fn == null) {
+      unawaited(SimerPlatform.instance.audioWritePcm(samples));
+      return samples.length;
+    }
     final p = calloc<Int16>(samples.length);
     try {
       p.asTypedList(samples.length).setAll(0, samples);
-      return _audioWritePcm(p, samples.length);
+      return fn(p, samples.length);
     } finally {
       calloc.free(p);
     }
   }
 
   Int16List readPcm(int maxSamples) {
+    final fn = _audioReadPcm;
+    if (fn == null) return Int16List(0);
     final p = calloc<Int16>(maxSamples);
     try {
-      final n = _audioReadPcm(p, maxSamples);
+      final n = fn(p, maxSamples);
       if (n <= 0) return Int16List(0);
       return Int16List.fromList(p.asTypedList(n));
     } finally {
@@ -653,20 +790,34 @@ class SimerFfi {
     }
   }
 
-  void setAudioMute(bool muted) => _audioSetMute(muted ? 1 : 0);
+  void setAudioMute(bool muted) {
+    final fn = _audioSetMute;
+    if (fn == null) {
+      unawaited(SimerPlatform.instance.audioSetMute(muted));
+      return;
+    }
+    fn(muted ? 1 : 0);
+  }
 
   void playDtmf(String digit, {int durationMs = 120}) {
     if (digit.isEmpty) return;
-    _audioPlayDtmf(digit.codeUnitAt(0), durationMs);
+    final fn = _audioPlayDtmf;
+    if (fn == null) {
+      unawaited(SimerPlatform.instance.audioPlayDtmf(digit, durationMs: durationMs));
+      return;
+    }
+    fn(digit.codeUnitAt(0), durationMs);
   }
 
   /* ==== Win32 File Dialogs ==== */
 
   String? openFileDialog({String title = '选择文件', String filter = 'All Files (*.*)|*.*'}) {
+    final fn = _winOpenFileDialog;
+    if (fn == null) return null;
     final pt = title.toNativeUtf8();
     final pf = filter.toNativeUtf8();
     try {
-      return _consumeCString(_winOpenFileDialog(pt, pf));
+      return _consumeCString(fn(pt, pf));
     } finally {
       calloc.free(pt); calloc.free(pf);
     }
@@ -677,11 +828,13 @@ class SimerFfi {
     String filter = 'All Files (*.*)|*.*',
     String defaultName = '',
   }) {
+    final fn = _winSaveFileDialog;
+    if (fn == null) return null;
     final pt = title.toNativeUtf8();
     final pf = filter.toNativeUtf8();
     final pd = defaultName.toNativeUtf8();
     try {
-      return _consumeCString(_winSaveFileDialog(pt, pf, pd));
+      return _consumeCString(fn(pt, pf, pd));
     } finally {
       calloc.free(pt); calloc.free(pf); calloc.free(pd);
     }

@@ -1,12 +1,10 @@
 package com.amandaus.simer.euicc;
 
-import android.content.Context;
-import android.text.TextUtils;
-
-import com.amandaus.simer.core.SimerBridge;
-
-import java.io.File;
-
+/**
+ * Clean standalone JNI wrapper for precompiled arm64-v8a `libsimer_lpac.so`.
+ * Removes legacy InMemoryDexClassLoader references from Simer 1.3.3 so Flutter Android 1.3.4
+ * loads `libsimer_lpac.so` directly via standard Android nativeLibraryDir.
+ */
 public final class LpacEngine {
     private static volatile boolean sLoaded = false;
     private static volatile String sLoadError = null;
@@ -17,65 +15,15 @@ public final class LpacEngine {
 
     private LpacEngine() {}
 
-    /**
-     * LpacEngine lives inside encrypted InMemoryDexClassLoader whose default nativeLibraryDirectories
-     * only contain [/system/lib64, /system_ext/lib64]. Load libsimer_lpac.so by absolute path from
-     * the app's nativeLibraryDir via System.load() so JNI_OnLoad binds directly to this ClassLoader.
-     */
     private static synchronized void ensureLoaded() {
         if (sLoaded) return;
-        Throwable lastErr = null;
-
-        // 1. Primary: absolute path from ApplicationInfo.nativeLibraryDir
-        try {
-            Context ctx = EasyEuiccLauncher.getAppContext();
-            if (ctx != null && ctx.getApplicationInfo() != null) {
-                String libDir = ctx.getApplicationInfo().nativeLibraryDir;
-                if (!TextUtils.isEmpty(libDir)) {
-                    File so = new File(libDir, "libsimer_lpac.so");
-                    if (so.isFile()) {
-                        System.load(so.getAbsolutePath());
-                        sLoaded = true;
-                        sLoadError = null;
-                        return;
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            lastErr = t;
-        }
-
-        // 2. Fallback: derive lib/arm64 beside base.apk
-        try {
-            String apk = SimerBridge.getApkHint();
-            if (!TextUtils.isEmpty(apk)) {
-                File parent = new File(apk).getParentFile();
-                if (parent != null) {
-                    String[] rels = { "lib/arm64/libsimer_lpac.so", "lib/arm64-v8a/libsimer_lpac.so" };
-                    for (String rel : rels) {
-                        File so = new File(parent, rel);
-                        if (so.isFile()) {
-                            System.load(so.getAbsolutePath());
-                            sLoaded = true;
-                            sLoadError = null;
-                            return;
-                        }
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            lastErr = t;
-        }
-
-        // 3. Final fallback: standard loadLibrary
         try {
             System.loadLibrary("simer_lpac");
             sLoaded = true;
             sLoadError = null;
         } catch (Throwable t) {
-            lastErr = t;
             sLoaded = false;
-            sLoadError = lastErr.getClass().getSimpleName() + ": " + lastErr.getMessage();
+            sLoadError = t.getClass().getSimpleName() + ": " + t.getMessage();
         }
     }
 

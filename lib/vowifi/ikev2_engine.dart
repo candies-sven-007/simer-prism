@@ -402,7 +402,7 @@ class IkeV2Engine {
           throw StateError('EAP-AKA Challenge 缺少 AT_RAND/AT_AUTN (attrs=${akaAttrs.keys.toList()})');
         }
 
-        final authRes = UsimReader.authenticate(
+        final authRes = await UsimReader.authenticate(
           card.readerName,
           Uint8List.fromList(rand16.sublist(2, 18)),
           Uint8List.fromList(autn16.sublist(2, 18)),

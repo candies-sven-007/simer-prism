@@ -23,11 +23,14 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -37,40 +40,53 @@ import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
 /**
- * Unified LpacBridge supporting BOTH:
+ * Unified LpacBridge + Multi-AID USIM Card Bridge supporting BOTH:
  *  1) External USB CCID Smartcard Readers (Generic EMV / Alcor / ACS / ESTK USB — zero ARA-M needed)
- *  2) Built-in OMAPI SIM slots (SIM1 / SIM2 — automatically filters out NFC eSE* secure elements
- *     and probes each slot's real ISD-R / ARA-M status so regular SIM cards are never mislabeled).
+ *  2) Built-in OMAPI SIM slots (SIM1 / SIM2 — supports both ISD-R for LPAC and multi-AID logical
+ *     channels such as USIM A0000000871002 for Vo-WiFi Option 1B, surfacing structured
+ *     OMAPI_SECURITY_DENIED when regular SIMs or unconfigured eSTK cards deny access).
  */
 public final class OmapiBridge implements LpacBridge {
     private static final String TAG = "SimerCardBridge";
+
+    public static final String ERR_OMAPI_SECURITY_DENIED = "OMAPI_SECURITY_DENIED";
 
     public static final byte[] ISDR_AID = new byte[] {
             (byte) 0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, (byte) 0xFF,
             (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0x89, 0x00, 0x00, 0x01, 0x00
     };
 
+    public static final class OmapiSecurityDeniedException extends RuntimeException {
+        public final String errorCode;
+
+        public OmapiSecurityDeniedException(String message, Throwable cause) {
+            super(message, cause);
+            this.errorCode = ERR_OMAPI_SECURITY_DENIED;
+        }
+    }
+
     public enum ReaderState {
-        READY_EUICC,          // Verified eUICC / ISD-R ready (or USB reader with card inserted)
-        USB_NEED_PERMISSION,  // USB CCID reader detected, needs Android USB permission
-        NO_CARD,              // Empty slot or USB reader with no card inserted
-        NON_EUICC_SIM,        // Regular physical SIM (no ISD-R)
-        LOCKED_OR_REGULAR     // OMAPI SecurityException (either regular SIM without ARA-M or eSTK missing SHA-1 rule)
+        READY_EUICC,
+        USB_NEED_PERMISSION,
+        NO_CARD,
+        NON_EUICC_SIM,
+        LOCKED_OR_REGULAR
     }
 
     public static final class SlotInfo {
-        public final String id;            // "USB:/dev/bus/usb/..." or "SIM2" / "SIM1"
-        public final String name;          // Short chip label, e.g. "USB" or "SIM2"
-        public final String displayName;   // Full title, e.g. "Generic EMV Smartcard Reader" or "内置卡槽 SIM2"
-        public final String subtitle;      // Concise status description
+        public final String id;
+        public final String name;
+        public final String displayName;
+        public final String subtitle;
         public final boolean isUsb;
         public final boolean present;
         public final ReaderState state;
+        public final String atrHex;
         public final UsbCcidTransport.UsbReaderDevice usbDevice;
 
         public SlotInfo(String id, String name, String displayName, String subtitle,
                         boolean isUsb, boolean present, ReaderState state,
-                        UsbCcidTransport.UsbReaderDevice usbDevice) {
+                        String atrHex, UsbCcidTransport.UsbReaderDevice usbDevice) {
             this.id = id;
             this.name = name;
             this.displayName = displayName;
@@ -78,13 +94,37 @@ public final class OmapiBridge implements LpacBridge {
             this.isUsb = isUsb;
             this.present = present;
             this.state = state;
+            this.atrHex = atrHex != null ? atrHex : "";
             this.usbDevice = usbDevice;
+        }
+    }
+
+    private static final class CardHandle {
+        final int id;
+        final String readerId;
+        final boolean isUsb;
+        final Session omapiSession;
+        final UsbCcidTransport usbTransport;
+        final String atrHex;
+        final Map<Integer, Channel> omapiChannels = new ConcurrentHashMap<>();
+        final AtomicInteger nextChannelId = new AtomicInteger(1);
+
+        CardHandle(int id, String readerId, boolean isUsb, Session session,
+                   UsbCcidTransport usb, String atrHex) {
+            this.id = id;
+            this.readerId = readerId;
+            this.isUsb = isUsb;
+            this.omapiSession = session;
+            this.usbTransport = usb;
+            this.atrHex = atrHex != null ? atrHex : "";
         }
     }
 
     private final Context mContext;
     private final Executor mExecutor = Executors.newSingleThreadExecutor();
     private final UsbCcidTransport mUsbTransport;
+    private final AtomicInteger mHandleSeq = new AtomicInteger(1);
+    private final Map<Integer, CardHandle> mCardHandles = new ConcurrentHashMap<>();
 
     private volatile SEService mService;
     private volatile String mSelectedReaderId = "";
@@ -132,13 +172,43 @@ public final class OmapiBridge implements LpacBridge {
         this.mSelectedUsbDevice = slot.usbDevice;
     }
 
-    public void setSelectedReaderName(String readerName) {
-        if (readerName != null && !readerName.isEmpty()) {
-            this.mSelectedReaderId = readerName;
-            this.mSelectedShortLabel = readerName;
-            this.mSelectedDisplayName = readerName.startsWith("USB:") ? "USB 读卡器" : ("内置卡槽 " + readerName);
-            this.mSelectedIsUsb = readerName.startsWith("USB:");
+    public synchronized void selectReaderById(String readerId) {
+        if (readerId == null || readerId.trim().isEmpty()) return;
+        String clean = normalizeReaderId(readerId);
+        if (clean.startsWith("USB:")) {
+            this.mSelectedReaderId = clean;
+            this.mSelectedShortLabel = "USB";
+            this.mSelectedDisplayName = "USB 读卡器";
+            this.mSelectedIsUsb = true;
+            this.mSelectedUsbDevice = findUsbDeviceById(clean);
+            if (this.mSelectedUsbDevice != null) {
+                this.mSelectedDisplayName = this.mSelectedUsbDevice.displayName;
+            }
+        } else {
+            this.mSelectedReaderId = clean;
+            this.mSelectedShortLabel = clean;
+            this.mSelectedDisplayName = "内置卡槽 " + clean;
+            this.mSelectedIsUsb = false;
+            this.mSelectedUsbDevice = null;
         }
+    }
+
+    public UsbCcidTransport.UsbReaderDevice findUsbDeviceById(String readerId) {
+        if (readerId == null) return null;
+        for (UsbCcidTransport.UsbReaderDevice u : UsbCcidTransport.findCcidDevices(mContext)) {
+            if (u.deviceKey.equalsIgnoreCase(readerId)) {
+                return u;
+            }
+        }
+        return null;
+    }
+
+    private static String normalizeReaderId(String raw) {
+        String s = raw.trim();
+        if (s.regionMatches(true, 0, "OMAPI:", 0, 6)) {
+            return s.substring(6).trim();
+        }
+        return s;
     }
 
     public String getLastAtrHex() {
@@ -186,10 +256,6 @@ public final class OmapiBridge implements LpacBridge {
         }
     }
 
-    /**
-     * Discovers all external USB CCID readers + built-in OMAPI SIM slots (skipping NFC eSE/SD).
-     * Automatically selects the best ready eUICC reader if current selection is empty or disconnected.
-     */
     public synchronized List<SlotInfo> discoverReaders(boolean autoSelectBest) {
         List<SlotInfo> out = new ArrayList<>();
         UsbManager usbMgr = (UsbManager) mContext.getSystemService(Context.USB_SERVICE);
@@ -200,38 +266,23 @@ public final class OmapiBridge implements LpacBridge {
             boolean hasPerm = (usbMgr != null && usbMgr.hasPermission(u.device));
             if (!hasPerm) {
                 out.add(new SlotInfo(
-                        u.deviceKey,
-                        "USB",
-                        u.displayName,
+                        u.deviceKey, "USB", u.displayName,
                         "USB CCID · 点击授权访问（免 ARA-M）",
-                        true,
-                        true,
-                        ReaderState.USB_NEED_PERMISSION,
-                        u
+                        true, true, ReaderState.USB_NEED_PERMISSION, "", u
                 ));
             } else {
                 int presence = UsbCcidTransport.probeCardPresence(mContext, u);
                 if (presence == 1) {
                     out.add(new SlotInfo(
-                            u.deviceKey,
-                            "USB",
-                            u.displayName,
+                            u.deviceKey, "USB", u.displayName,
                             "USB CCID · 读卡器内未检测到卡片",
-                            true,
-                            false,
-                            ReaderState.NO_CARD,
-                            u
+                            true, false, ReaderState.NO_CARD, "", u
                     ));
                 } else {
                     out.add(new SlotInfo(
-                            u.deviceKey,
-                            "USB",
-                            u.displayName,
+                            u.deviceKey, "USB", u.displayName,
                             "USB CCID · 已插卡（免 ARA-M 规则）",
-                            true,
-                            true,
-                            ReaderState.READY_EUICC,
-                            u
+                            true, true, ReaderState.READY_EUICC, "", u
                     ));
                 }
             }
@@ -247,34 +298,30 @@ public final class OmapiBridge implements LpacBridge {
                         if (rName == null) continue;
                         String upper = rName.toUpperCase(Locale.US);
                         if (!upper.startsWith("SIM") && !upper.startsWith("UICC")) {
-                            // Skip eSE1 (NFC Secure Element) and SD readers
                             continue;
                         }
                         boolean present = safePresent(r);
                         if (!present) {
                             out.add(new SlotInfo(
-                                    rName,
-                                    rName,
-                                    "内置卡槽 " + rName,
-                                    "OMAPI · 未插卡",
-                                    false,
-                                    false,
-                                    ReaderState.NO_CARD,
-                                    null
+                                    rName, rName, "内置卡槽 " + rName, "OMAPI · 未插卡",
+                                    false, false, ReaderState.NO_CARD, "", null
                             ));
                             continue;
                         }
-                        // Probe actual ISD-R capability so regular SIM cards aren't mislabeled
+
                         ReaderState state;
                         String subtitle;
+                        String atrHex = "";
                         Session s = null;
                         Channel ch = null;
                         try {
                             s = r.openSession();
                             byte[] atr = s.getATR();
-                            String atrHint = (atr != null && atr.length >= 4)
-                                    ? ("ATR " + toHex(atr).substring(0, Math.min(8, atr.length * 2)) + "…")
-                                    : "OMAPI";
+                            if (atr != null && atr.length > 0) {
+                                atrHex = toHex(atr);
+                            }
+                            String atrHint = atrHex.length() >= 8
+                                    ? ("ATR " + atrHex.substring(0, 8) + "…") : "OMAPI";
                             ch = s.openLogicalChannel(ISDR_AID, (byte) 0x00);
                             if (ch != null) {
                                 state = ReaderState.READY_EUICC;
@@ -298,14 +345,8 @@ public final class OmapiBridge implements LpacBridge {
                         }
 
                         out.add(new SlotInfo(
-                                rName,
-                                rName,
-                                "内置卡槽 " + rName,
-                                subtitle,
-                                false,
-                                true,
-                                state,
-                                null
+                                rName, rName, "内置卡槽 " + rName, subtitle,
+                                false, true, state, atrHex, null
                         ));
                     }
                 }
@@ -314,7 +355,6 @@ public final class OmapiBridge implements LpacBridge {
             }
         }
 
-        // Keep existing selection synced if still present & usable; otherwise auto-select best
         SlotInfo existing = null;
         for (SlotInfo s : out) {
             if (s.id.equalsIgnoreCase(mSelectedReaderId)) {
@@ -336,29 +376,219 @@ public final class OmapiBridge implements LpacBridge {
     }
 
     private SlotInfo pickBestSlot(List<SlotInfo> list, SlotInfo fallbackExisting) {
-        // 1. USB CCID reader with card inserted & permission granted
         for (SlotInfo s : list) {
             if (s.isUsb && s.state == ReaderState.READY_EUICC) return s;
         }
-        // 2. Built-in OMAPI SIM slot verified as READY_EUICC (prefer SIM2 over SIM1 if both ready)
         for (SlotInfo s : list) {
             if (!s.isUsb && s.state == ReaderState.READY_EUICC && "SIM2".equalsIgnoreCase(s.name)) return s;
         }
         for (SlotInfo s : list) {
             if (!s.isUsb && s.state == ReaderState.READY_EUICC) return s;
         }
-        // 3. USB CCID reader awaiting permission
         for (SlotInfo s : list) {
             if (s.isUsb && s.state == ReaderState.USB_NEED_PERMISSION) return s;
         }
-        // 4. Existing selection if still present
         if (fallbackExisting != null) return fallbackExisting;
-        // 5. First present SIM
         for (SlotInfo s : list) {
             if (s.present) return s;
         }
         return list.isEmpty() ? null : list.get(0);
     }
+
+    /* ========================================================================
+     * Multi-AID Card Handle API for Dart UsimReader (Option 1B OMAPI + USB)
+     * ======================================================================== */
+
+    public synchronized int openCardHandle(String readerId) {
+        String clean = normalizeReaderId(readerId != null ? readerId : mSelectedReaderId);
+        if (clean.startsWith("USB:")) {
+            UsbCcidTransport.UsbReaderDevice dev = findUsbDeviceById(clean);
+            if (dev == null) {
+                mLastError = "未找到 USB 读卡器: " + clean;
+                return -1;
+            }
+            UsbCcidTransport usb = new UsbCcidTransport(mContext);
+            if (!usb.connect(dev)) {
+                mLastError = usb.getLastError();
+                return -1;
+            }
+            int hid = mHandleSeq.getAndIncrement();
+            mCardHandles.put(hid, new CardHandle(hid, clean, true, null, usb, usb.getLastAtrHex()));
+            return hid;
+        }
+
+        if (!ensureConnected()) return -1;
+        Reader target = findOmapiReaderByName(clean);
+        if (target == null) {
+            mLastError = "未找到内置卡槽: " + clean;
+            return -1;
+        }
+        if (!safePresent(target)) {
+            mLastError = clean + " 卡槽未检测到卡片";
+            return -1;
+        }
+        try {
+            Session session = target.openSession();
+            byte[] atr = session.getATR();
+            String atrHex = (atr != null && atr.length > 0) ? toHex(atr) : "";
+            int hid = mHandleSeq.getAndIncrement();
+            mCardHandles.put(hid, new CardHandle(hid, clean, false, session, null, atrHex));
+            return hid;
+        } catch (SecurityException se) {
+            throw new OmapiSecurityDeniedException(
+                    "OMAPI 打开卡槽 " + clean + " 被拒绝（缺少 ARA-M 规则）: " + se.getMessage(), se);
+        } catch (Throwable t) {
+            mLastError = "打开 OMAPI 会话失败: " + t.getMessage();
+            return -1;
+        }
+    }
+
+    public synchronized void closeCardHandle(int handleId) {
+        CardHandle h = mCardHandles.remove(handleId);
+        if (h == null) return;
+        if (h.isUsb) {
+            if (h.usbTransport != null) {
+                h.usbTransport.disconnect();
+            }
+            return;
+        }
+        for (Channel ch : h.omapiChannels.values()) {
+            try { if (ch != null && ch.isOpen()) ch.close(); } catch (Throwable ignored) {}
+        }
+        h.omapiChannels.clear();
+        if (h.omapiSession != null) {
+            try { if (!h.omapiSession.isClosed()) h.omapiSession.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public synchronized String getCardHandleAtr(int handleId) {
+        CardHandle h = mCardHandles.get(handleId);
+        return h != null ? h.atrHex : "";
+    }
+
+    /**
+     * Opens a logical channel for ANY AID (e.g. USIM A0000000871002 or ISD-R).
+     * Returns logical channel id (>= 1), -1 if AID not found, or throws
+     * [OmapiSecurityDeniedException] with code OMAPI_SECURITY_DENIED on SecurityException.
+     */
+    public synchronized int openCardLogicalChannel(int handleId, byte[] aid) {
+        CardHandle h = mCardHandles.get(handleId);
+        if (h == null || aid == null || aid.length == 0) return -1;
+
+        if (h.isUsb) {
+            int rc = h.usbTransport.openLogicalChannel(aid);
+            if (rc < 0) {
+                mLastError = h.usbTransport.getLastError();
+                return -1;
+            }
+            return 1;
+        }
+
+        if (h.omapiSession == null || h.omapiSession.isClosed()) {
+            mLastError = "OMAPI 会话已关闭";
+            return -1;
+        }
+        Channel ch = null;
+        try {
+            ch = h.omapiSession.openLogicalChannel(aid, (byte) 0x00);
+            if (ch == null) {
+                return -1;
+            }
+            int assigned = h.nextChannelId.getAndIncrement();
+            if (assigned > 19) assigned = 1;
+            h.omapiChannels.put(assigned, ch);
+            return assigned;
+        } catch (SecurityException se) {
+            try { if (ch != null && ch.isOpen()) ch.close(); } catch (Throwable ignored) {}
+            throw new OmapiSecurityDeniedException(
+                    "OMAPI 打开逻辑通道被系统拒绝（普通 SIM 卡或 eSTK 缺少 USIM ARA-M 规则）", se);
+        } catch (NoSuchElementException nse) {
+            try { if (ch != null && ch.isOpen()) ch.close(); } catch (Throwable ignored) {}
+            return -1;
+        } catch (Throwable t) {
+            try { if (ch != null && ch.isOpen()) ch.close(); } catch (Throwable ignored) {}
+            mLastError = "OMAPI 打开逻辑通道异常: " + t.getMessage();
+            return -1;
+        }
+    }
+
+    public synchronized void closeCardLogicalChannel(int handleId, int channelId) {
+        CardHandle h = mCardHandles.get(handleId);
+        if (h == null) return;
+        if (h.isUsb) {
+            h.usbTransport.closeLogicalChannel();
+            return;
+        }
+        Channel ch = h.omapiChannels.remove(channelId);
+        if (ch != null) {
+            try { if (ch.isOpen()) ch.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public synchronized byte[] transmitCardHandle(int handleId, int channelId, byte[] apdu) {
+        CardHandle h = mCardHandles.get(handleId);
+        if (h == null || apdu == null || apdu.length < 4) return null;
+
+        if (h.isUsb) {
+            byte[] res = h.usbTransport.transmitForLpac(apdu);
+            if (res == null) mLastError = h.usbTransport.getLastError();
+            return res;
+        }
+
+        Channel ch = h.omapiChannels.get(channelId);
+        if (ch == null || !ch.isOpen()) {
+            // Fallback to sole open channel if caller passed channel 0
+            if (h.omapiChannels.size() == 1) {
+                ch = h.omapiChannels.values().iterator().next();
+            }
+        }
+        if (ch == null || !ch.isOpen()) {
+            mLastError = "OMAPI 逻辑通道未打开 (ch=" + channelId + ")";
+            return null;
+        }
+        try {
+            return ch.transmit(apdu);
+        } catch (SecurityException se) {
+            throw new OmapiSecurityDeniedException(
+                    "OMAPI APDU 传输被拒绝: " + se.getMessage(), se);
+        } catch (Throwable t) {
+            mLastError = "OMAPI APDU 传输异常: " + t.getMessage();
+            return null;
+        }
+    }
+
+    public synchronized int resetReader(String readerId) {
+        // Close any active card handles on this reader first
+        String clean = normalizeReaderId(readerId != null ? readerId : mSelectedReaderId);
+        List<Integer> toClose = new ArrayList<>();
+        for (Map.Entry<Integer, CardHandle> e : mCardHandles.entrySet()) {
+            if (e.getValue().readerId.equalsIgnoreCase(clean)) {
+                toClose.add(e.getKey());
+            }
+        }
+        for (Integer id : toClose) {
+            closeCardHandle(id);
+        }
+        selectReaderById(clean);
+        forceResetSessions();
+        return 0;
+    }
+
+    private Reader findOmapiReaderByName(String name) {
+        if (!ensureConnected()) return null;
+        Reader[] readers = mService.getReaders();
+        if (readers == null) return null;
+        for (Reader r : readers) {
+            if (r.getName() != null && r.getName().equalsIgnoreCase(name)) {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    /* ========================================================================
+     * LpacBridge Implementation (USB CCID + Built-in OMAPI ISD-R)
+     * ======================================================================== */
 
     private Reader findTargetOmapiReader() {
         if (!ensureConnected()) return null;
@@ -417,22 +647,19 @@ public final class OmapiBridge implements LpacBridge {
                 Log.w(TAG, "closeSessions warning", t);
             }
         }
-        try {
-            Thread.sleep(350);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
+        try { Thread.sleep(350); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
     }
 
     public synchronized void shutdown() {
+        for (Integer id : new ArrayList<>(mCardHandles.keySet())) {
+            closeCardHandle(id);
+        }
         mUsbTransport.disconnect();
         closeChannelQuietly();
         closeSessionQuietly();
         if (mService != null) {
             try {
-                if (mService.isConnected()) {
-                    mService.shutdown();
-                }
+                if (mService.isConnected()) mService.shutdown();
             } catch (Throwable ignored) {}
             mService = null;
         }
@@ -440,18 +667,14 @@ public final class OmapiBridge implements LpacBridge {
 
     private void closeChannelQuietly() {
         if (mChannel != null) {
-            try {
-                if (mChannel.isOpen()) mChannel.close();
-            } catch (Throwable ignored) {}
+            try { if (mChannel.isOpen()) mChannel.close(); } catch (Throwable ignored) {}
             mChannel = null;
         }
     }
 
     private void closeSessionQuietly() {
         if (mSession != null) {
-            try {
-                if (!mSession.isClosed()) mSession.close();
-            } catch (Throwable ignored) {}
+            try { if (!mSession.isClosed()) mSession.close(); } catch (Throwable ignored) {}
             mSession = null;
         }
     }
@@ -460,19 +683,13 @@ public final class OmapiBridge implements LpacBridge {
     public synchronized int apduConnect() {
         mLastError = "";
         if (mSelectedIsUsb) {
-            // Re-resolve USB device if handle was refreshed
             UsbCcidTransport.UsbReaderDevice target = mSelectedUsbDevice;
             if (target == null) {
-                for (UsbCcidTransport.UsbReaderDevice u : UsbCcidTransport.findCcidDevices(mContext)) {
-                    if (u.deviceKey.equalsIgnoreCase(mSelectedReaderId)) {
-                        target = u;
-                        mSelectedUsbDevice = u;
-                        break;
-                    }
-                }
+                target = findUsbDeviceById(mSelectedReaderId);
+                mSelectedUsbDevice = target;
             }
             if (target == null) {
-                mLastError = "USB 读卡器已断开连接，请检查转接头或切换回内置卡槽";
+                mLastError = "USB 读卡器已断开连接";
                 return -1;
             }
             boolean ok = mUsbTransport.connect(target);
@@ -518,9 +735,7 @@ public final class OmapiBridge implements LpacBridge {
     public synchronized int apduLogicChannelOpen(byte[] aid) {
         if (mSelectedIsUsb) {
             int ch = mUsbTransport.openLogicalChannel(aid);
-            if (ch < 0) {
-                mLastError = mUsbTransport.getLastError();
-            }
+            if (ch < 0) mLastError = mUsbTransport.getLastError();
             return ch;
         }
         if (mSession == null || mSession.isClosed()) {
@@ -531,15 +746,15 @@ public final class OmapiBridge implements LpacBridge {
         try {
             mChannel = mSession.openLogicalChannel(aid, (byte) 0x00);
             if (mChannel == null) {
-                mLastError = mSelectedShortLabel + " 无法打开 ISD-R 通道（该卡槽可能是普通 SIM 卡，或 eSTK 未写入本应用 ARA-M 规则）";
+                mLastError = mSelectedShortLabel + " 无法打开 ISD-R 通道";
                 return -1;
             }
             return 0;
         } catch (SecurityException se) {
-            mLastError = mSelectedShortLabel + " 访问被系统拦截：如果此卡槽插的是普通手机卡（非 eSTK），请点击顶部切换至 eSTK 所在卡槽或 USB 读卡器；如果确认是 eSTK，请在「诊断」页复制 SHA-1 写入第 4 槽 ARA-M。";
+            mLastError = ERR_OMAPI_SECURITY_DENIED + ": " + mSelectedShortLabel + " 访问被系统拦截";
             return -1;
         } catch (NoSuchElementException nse) {
-            mLastError = mSelectedShortLabel + " 是普通实体 SIM 卡（未找到 ISD-R 应用），请点击顶部切换至 eSTK 所在卡槽或 USB 读卡器。";
+            mLastError = mSelectedShortLabel + " 是普通实体 SIM 卡（未找到 ISD-R 应用）";
             return -1;
         } catch (Throwable t) {
             mLastError = "打开逻辑通道失败 (" + mSelectedShortLabel + "): " + t.getMessage();
@@ -560,9 +775,7 @@ public final class OmapiBridge implements LpacBridge {
     public synchronized byte[] apduTransmit(byte[] tx) {
         if (mSelectedIsUsb) {
             byte[] res = mUsbTransport.transmitForLpac(tx);
-            if (res == null) {
-                mLastError = mUsbTransport.getLastError();
-            }
+            if (res == null) mLastError = mUsbTransport.getLastError();
             return res;
         }
         if (mChannel == null || !mChannel.isOpen()) {
@@ -588,12 +801,10 @@ public final class OmapiBridge implements LpacBridge {
     private synchronized SSLSocketFactory getGsmaSslSocketFactory() {
         if (mGsmaSslFactory != null) return mGsmaSslFactory;
         try {
-            // 1. Default Android system TrustManager (WebPKI roots)
             TrustManagerFactory sysTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             sysTmf.init((KeyStore) null);
             X509TrustManager sysTm = findX509Tm(sysTmf.getTrustManagers());
 
-            // 2. GSMA SGP.22 RSP CI Root Certificates bundled in assets/rsp_ci/gsma_rsp_ci_roots.pem
             KeyStore gsmaKs = KeyStore.getInstance(KeyStore.getDefaultType());
             gsmaKs.load(null, null);
             try (InputStream pemIn = mContext.getAssets().open("rsp_ci/gsma_rsp_ci_roots.pem")) {
@@ -603,6 +814,8 @@ public final class OmapiBridge implements LpacBridge {
                 for (Certificate c : certs) {
                     gsmaKs.setCertificateEntry("gsma_ci_" + (idx++), c);
                 }
+            } catch (Throwable ignored) {
+                return null;
             }
             TrustManagerFactory gsmaTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             gsmaTmf.init(gsmaKs);
@@ -620,17 +833,10 @@ public final class OmapiBridge implements LpacBridge {
                 public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
                     CertificateException lastErr = null;
                     if (fGsma != null) {
-                        try {
-                            fGsma.checkServerTrusted(chain, authType);
-                            return;
-                        } catch (CertificateException ce) {
-                            lastErr = ce;
-                        }
+                        try { fGsma.checkServerTrusted(chain, authType); return; }
+                        catch (CertificateException ce) { lastErr = ce; }
                     }
-                    if (fSys != null) {
-                        fSys.checkServerTrusted(chain, authType);
-                        return;
-                    }
+                    if (fSys != null) { fSys.checkServerTrusted(chain, authType); return; }
                     if (lastErr != null) throw lastErr;
                 }
 
@@ -693,9 +899,7 @@ public final class OmapiBridge implements LpacBridge {
                     if (h == null) continue;
                     int idx = h.indexOf(':');
                     if (idx > 0) {
-                        String key = h.substring(0, idx).trim();
-                        String val = h.substring(idx + 1).trim();
-                        conn.setRequestProperty(key, val);
+                        conn.setRequestProperty(h.substring(0, idx).trim(), h.substring(idx + 1).trim());
                     }
                 }
             }
@@ -716,9 +920,7 @@ public final class OmapiBridge implements LpacBridge {
                 try (InputStream in = is; ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
                     byte[] buf = new byte[4096];
                     int n;
-                    while ((n = in.read(buf)) != -1) {
-                        baos.write(buf, 0, n);
-                    }
+                    while ((n = in.read(buf)) != -1) baos.write(buf, 0, n);
                     outRx[0] = baos.toByteArray();
                 }
             } else {
@@ -726,72 +928,16 @@ public final class OmapiBridge implements LpacBridge {
             }
             if (code >= 400) {
                 mLastHttpErrorKind = "HTTP";
-                String body = (outRx[0] != null && outRx[0].length > 0)
-                        ? new String(outRx[0], java.nio.charset.StandardCharsets.UTF_8) : "";
-                if (body.length() > 180) body = body.substring(0, 180) + "…";
-                mLastError = "[HTTP " + code + "] SM-DP+ 返回错误" + (body.isEmpty() ? "" : (": " + body));
+                mLastError = "[HTTP " + code + "] SM-DP+ 返回错误";
             }
             return code;
-        } catch (java.net.UnknownHostException uhe) {
-            mLastHttpErrorKind = "DNS";
-            String host = "";
-            try { host = new URL(urlStr).getHost(); } catch (Throwable ignored) {}
-            mLastError = "[DNS 无法解析] 域名 \"" + host + "\" 无可用解析记录（可能是运营商/Thales 停用地址或仅限本国网络，如确认无需回执可直接本地删除释放空间）。\n原始错误: " + uhe.getMessage();
-            return -1;
-        } catch (javax.net.ssl.SSLException ssle) {
-            mLastHttpErrorKind = "TLS";
-            mLastError = "[TLS 证书/握手失败] 已启用 9 个 GSMA RSP CI 根证书 + 系统 CA，仍无法建立安全连接。\n目标: " + urlStr + "\n原始错误: " + ssle.getClass().getSimpleName() + ": " + ssle.getMessage();
-            return -1;
-        } catch (java.net.SocketTimeoutException ste) {
-            mLastHttpErrorKind = "TIMEOUT";
-            mLastError = "[网络超时] 连接 SM-DP+ 超时，请检查代理或切换网络后重试。\n目标: " + urlStr + "\n原始错误: " + ste.getMessage();
-            return -1;
         } catch (Throwable t) {
             mLastHttpErrorKind = "NET";
-            mLastError = "[网络请求失败] 目标: " + urlStr + "\n" + t.getClass().getSimpleName() + ": " + t.getMessage();
+            mLastError = "[网络请求失败] " + t.getClass().getSimpleName() + ": " + t.getMessage();
             return -1;
         } finally {
             if (conn != null) conn.disconnect();
         }
-    }
-
-    public synchronized String runCompatibilityCheck() {
-        StringBuilder sb = new StringBuilder();
-        PackageManager pm = mContext.getPackageManager();
-        boolean hasUicc = pm.hasSystemFeature(PackageManager.FEATURE_SE_OMAPI_UICC);
-        boolean hasUsbHost = pm.hasSystemFeature(PackageManager.FEATURE_USB_HOST);
-        sb.append("• USB Host 读卡器支持: ").append(hasUsbHost ? "支持 (CCID 免 ARA-M)" : "不支持").append("\n");
-        sb.append("• OMAPI UICC 硬件特性: ").append(hasUicc ? "支持" : "未声明").append("\n");
-        sb.append("• libsimer_lpac.so 引擎: ")
-                .append(LpacEngine.isLoaded() ? "已加载 (arm64-v8a)" : "加载失败: " + LpacEngine.getLoadError())
-                .append("\n");
-
-        List<SlotInfo> slots = discoverReaders(false);
-        if (slots.isEmpty()) {
-            sb.append("\n未检测到任何 USB 读卡器或内置 SIM 卡槽。");
-            return sb.toString();
-        }
-        for (SlotInfo s : slots) {
-            sb.append("\n[").append(s.displayName).append("] ");
-            switch (s.state) {
-                case READY_EUICC:
-                    sb.append("✓ 可用 — ").append(s.subtitle);
-                    break;
-                case USB_NEED_PERMISSION:
-                    sb.append("⚠ 需授权 — ").append(s.subtitle);
-                    break;
-                case NO_CARD:
-                    sb.append("○ 未插卡");
-                    break;
-                case NON_EUICC_SIM:
-                    sb.append("— 普通实体 SIM 卡（非 eUICC）");
-                    break;
-                case LOCKED_OR_REGULAR:
-                    sb.append("— ").append(s.subtitle);
-                    break;
-            }
-        }
-        return sb.toString();
     }
 
     public static String toHex(byte[] data) {
@@ -801,5 +947,16 @@ public final class OmapiBridge implements LpacBridge {
             sb.append(String.format(Locale.US, "%02X", b & 0xFF));
         }
         return sb.toString();
+    }
+
+    public static byte[] fromHex(String hex) {
+        if (hex == null) return new byte[0];
+        String clean = hex.replaceAll("[^0-9a-fA-F]", "");
+        int n = clean.length() / 2;
+        byte[] out = new byte[n];
+        for (int i = 0; i < n; i++) {
+            out[i] = (byte) Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
     }
 }

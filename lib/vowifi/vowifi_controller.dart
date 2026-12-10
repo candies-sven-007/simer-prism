@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/models.dart';
 import '../core/session_logger.dart';
-import '../native/simer_ffi.dart';
+import '../native/simer_platform.dart';
 import '../services/cloud_presets.dart';
 import '../services/dial_guard.dart';
 import '../services/keep_alive_store.dart';
@@ -16,7 +16,10 @@ import 'usim_reader.dart';
 import 'virtual_net.dart';
 
 class VoWiFiController extends ChangeNotifier {
-  final SimerFfi _ffi = SimerFfi.instance;
+  final SimerPlatform? _injectedPlatform;
+  SimerPlatform get _platform => _injectedPlatform ?? SimerPlatform.instance;
+
+  VoWiFiController({SimerPlatform? platform}) : _injectedPlatform = platform;
 
   List<PcscReader> readers = const [];
   String selectedReader = '';
@@ -48,6 +51,7 @@ class VoWiFiController extends ChangeNotifier {
     final atr = (currentCard?.atr ?? '').toUpperCase();
     if (atr.contains('6573746B2E6D65')) return 'ESTKme Essential';
     if (chipInfo != null) return 'eSIM 芯片卡';
+    if (_platform.isOmapiReader(selectedReader)) return '内置 OMAPI 卡槽';
     return '普通实体卡';
   }
 
@@ -65,6 +69,9 @@ class VoWiFiController extends ChangeNotifier {
 
   Future<void> init() async {
     await Future<void>.delayed(Duration.zero);
+    await _platform.init();
+    _platform.onTaskRemoved = () => disconnectVoWiFi();
+
     final prefs = LocalStores.loadUiPrefs();
     darkMode = prefs.darkMode;
     reducedMotion = prefs.reducedMotion;
@@ -72,12 +79,16 @@ class VoWiFiController extends ChangeNotifier {
     contacts = LocalStores.loadContacts();
     callHistory = LocalStores.loadCalls();
     keepAliveCards = KeepAliveStore.loadCards();
+
     await refreshReaders();
     final withCard = readers.where((r) => r.hasCard).toList();
     if (withCard.isNotEmpty) {
       await loadCardAndProfiles(readerName: withCard.first.name);
     }
-    _readerPollTimer = Timer.periodic(const Duration(seconds: 3), (_) => refreshReaders(silent: true));
+    _readerPollTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => refreshReaders(silent: true),
+    );
     notifyListeners();
   }
 
@@ -90,7 +101,7 @@ class VoWiFiController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _readerPollTimer?.cancel();
-    disconnectVoWiFi();
+    unawaited(disconnectVoWiFi());
     super.dispose();
   }
 
@@ -107,7 +118,14 @@ class VoWiFiController extends ChangeNotifier {
   }
 
   Future<void> refreshReaders({bool silent = false}) async {
-    final list = _ffi.listReaders().map(PcscReader.fromJson).toList();
+    final raw = await _platform.listReaders();
+    final list = raw.map((j) {
+      // Support both Windows PC/SC schema and Android OmapiBridge SlotInfo schema.
+      final id = (j['id'] ?? j['name'] ?? '').toString();
+      final state = (j['state'] ?? (j['present'] == true ? 'present' : 'empty')).toString();
+      final atr = (j['atr'] ?? '').toString();
+      return PcscReader(name: id, state: state, atr: atr);
+    }).toList();
     readers = list;
     if (selectedReader.isEmpty && list.isNotEmpty) {
       final withCard = list.where((r) => r.hasCard).toList();
@@ -116,26 +134,76 @@ class VoWiFiController extends ChangeNotifier {
     if (!silent) notifyListeners();
   }
 
-  Future<void> loadCardAndProfiles({String? readerName}) async {
+  /// Safely switches an eSIM profile under [SimerPlatform.withHardwareLock]:
+  /// - Disconnects Vo-WiFi first if active;
+  /// - Clears cached USIM AID;
+  /// - Executes LPAC enable/disable;
+  /// - Performs cold card reset;
+  /// - Reloads profiles and USIM info before returning.
+  Future<Map<String, dynamic>> switchEsimProfile(
+    String iccid, {
+    required bool enable,
+    Duration settleDelay = const Duration(milliseconds: 450),
+  }) {
+    return _platform.withHardwareLock(() async {
+      final target = selectedReader;
+      if (target.isEmpty) {
+        return {'ok': false, 'error': '未选择读卡器'};
+      }
+
+      if (voWiFiStage == VoWiFiStage.registered || voWiFiStage == VoWiFiStage.connecting) {
+        SessionLogger.append('eSIM', '切卡前检测到 Vo-WiFi 活跃，先主动断开…');
+        await disconnectVoWiFi();
+      }
+
+      UsimReader.clearCachedAid();
+      final aid = chipInfo?.isdrAid ?? '';
+      final res = enable
+          ? await _platform.lpacEnableProfile(target, iccid, isdrAidHex: aid)
+          : await _platform.lpacDisableProfile(target, iccid, isdrAidHex: aid);
+
+      SessionLogger.append('eSIM', '执行冷复位以刷新 USIM 逻辑状态…');
+      await _platform.resetCard(target);
+      if (settleDelay > Duration.zero) {
+        await Future<void>.delayed(settleDelay);
+      }
+
+      await _loadCardAndProfilesUnlocked(readerName: target);
+      return res;
+    });
+  }
+
+  Future<void> loadCardAndProfiles({String? readerName}) {
+    return _platform.withHardwareLock(
+      () => _loadCardAndProfilesUnlocked(readerName: readerName),
+    );
+  }
+
+  Future<void> _loadCardAndProfilesUnlocked({String? readerName}) async {
     final target = readerName ?? selectedReader;
     if (target.isEmpty) return;
     selectedReader = target;
+    final isOmapi = _platform.isOmapiReader(target);
+
     UsimReader.clearCachedAid();
     currentCard = null;
     currentPreset = null;
-    SessionLogger.append('CARD', '读卡器：开始读卡（PC/SC: $target）');
+    SessionLogger.append(
+      'CARD',
+      '读卡器：开始读卡（${isOmapi ? "OMAPI 逻辑通道" : "PC/SC / USB"}: $target）',
+    );
 
-    final chipJson = _ffi.chipInfo(target);
+    final chipJson = await _platform.lpacChipInfo(target);
     if (chipJson['ok'] == true) {
       chipInfo = EuiccChipInfo.fromJson(chipJson);
-      final profJson = _ffi.listProfiles(target, isdrAidHex: chipInfo!.isdrAid);
+      final profJson = await _platform.lpacListProfiles(target, isdrAidHex: chipInfo!.isdrAid);
       if (profJson['ok'] == true) {
         profiles = ((profJson['profiles'] as List?) ?? const [])
             .whereType<Map<String, dynamic>>()
             .map(EsimProfile.fromJson)
             .toList();
       }
-      final notifJson = _ffi.listNotifications(target, isdrAidHex: chipInfo!.isdrAid);
+      final notifJson = await _platform.lpacListNotifications(target, isdrAidHex: chipInfo!.isdrAid);
       if (notifJson['ok'] == true) {
         notifications = ((notifJson['notifications'] as List?) ?? const [])
             .whereType<Map<String, dynamic>>()
@@ -143,8 +211,8 @@ class VoWiFiController extends ChangeNotifier {
             .toList();
       }
       SessionLogger.startOrUpdateSession(
-        channelTag: 'USB',
-        channelLabel: 'USB 读卡器',
+        channelTag: isOmapi ? 'OMAPI' : 'USB',
+        channelLabel: isOmapi ? '内置卡槽 $target' : 'USB 读卡器',
         cardType: 'eSIM 芯片卡',
         detail: 'EID=${chipInfo!.eid}',
       );
@@ -154,21 +222,54 @@ class VoWiFiController extends ChangeNotifier {
       notifications = const [];
     }
 
-    var sim = await UsimReader.readCard(target);
-    if ((sim == null || sim.imsi.isEmpty) && chipInfo != null && profiles.any((p) => p.isEnabled)) {
-      SessionLogger.append('CARD', '切卡后首次未检测到 USIM，触发 PC/SC 冷复位重试…');
-      _ffi.resetCard(target);
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      UsimReader.clearCachedAid();
-      sim = await UsimReader.readCard(target);
+    String? fallbackIccid;
+    for (final p in profiles) {
+      if (p.isEnabled && p.iccid.isNotEmpty) {
+        fallbackIccid = p.iccid;
+        break;
+      }
     }
+
+    SimCardInfo? sim;
+    try {
+      sim = await UsimReader.readCard(
+        target,
+        logicalChannelOnly: isOmapi,
+        fallbackIccid: fallbackIccid,
+        transport: _platform.cardTransport,
+      );
+      if ((sim == null || sim.imsi.isEmpty) &&
+          chipInfo != null &&
+          profiles.any((p) => p.isEnabled)) {
+        SessionLogger.append('CARD', '切卡后首次未检测到 USIM，触发冷复位重试…');
+        await _platform.resetCard(target);
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        UsimReader.clearCachedAid();
+        sim = await UsimReader.readCard(
+          target,
+          logicalChannelOnly: isOmapi,
+          fallbackIccid: fallbackIccid,
+          transport: _platform.cardTransport,
+        );
+      }
+    } on UsimAccessDeniedException catch (e) {
+      SessionLogger.append('CARD', 'OMAPI 安全拒绝 (${e.code}): ${e.message}');
+      voWiFiStage = VoWiFiStage.error;
+      voWiFiStatusText = '内置卡槽访问受限 (${e.code})：普通 SIM 卡或 eSTK 缺少 USIM ARA-M 规则';
+      cardDetailOpen = true;
+      notifyListeners();
+      return;
+    }
+
     if (sim != null) {
       currentCard = SimCardInfo(
         readerName: sim.readerName,
         atr: sim.atr,
         iccid: sim.iccid,
         imsi: sim.imsi,
-        msisdn: sim.msisdn.isNotEmpty ? sim.msisdn : (KeepAliveStore.findSavedPhoneNumber(sim.iccid) ?? ''),
+        msisdn: sim.msisdn.isNotEmpty
+            ? sim.msisdn
+            : (KeepAliveStore.findSavedPhoneNumber(sim.iccid) ?? ''),
         smsc: sim.smsc,
         spn: sim.spn,
         plmn: sim.plmn,
@@ -178,7 +279,11 @@ class VoWiFiController extends ChangeNotifier {
         eid: chipInfo?.eid ?? '',
       );
       if (sim.plmn.isNotEmpty) {
-        currentPreset = await CloudPresetsService.resolvePreset(sim.plmn, imsi: sim.imsi, iccid: sim.iccid);
+        currentPreset = await CloudPresetsService.resolvePreset(
+          sim.plmn,
+          imsi: sim.imsi,
+          iccid: sim.iccid,
+        );
         SessionLogger.append('VoWiFi', '读卡完成：PLMN ${sim.plmn}，配置 ${currentPreset!.name}');
       }
       cardDetailOpen = true;
@@ -203,13 +308,26 @@ class VoWiFiController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final preset = currentPreset ?? await CloudPresetsService.resolvePreset(card.plmn, imsi: card.imsi, iccid: card.iccid);
+      final preset = currentPreset ??
+          await CloudPresetsService.resolvePreset(
+            card.plmn,
+            imsi: card.imsi,
+            iccid: card.iccid,
+          );
       currentPreset = preset;
+
+      await _platform.startForegroundService(
+        carrier: preset.name,
+        status: '正在建立 Vo-WiFi…',
+      );
 
       exitIpInfo = await CloudPresetsService.probeExitIp();
       SessionLogger.append('VoWiFi', '出口探测：$exitIpInfo');
 
-      final addrs = await CloudPresetsService.resolveEpdgAddresses(preset.epdg, presetIps: preset.epdgIps);
+      final addrs = await CloudPresetsService.resolveEpdgAddresses(
+        preset.epdg,
+        presetIps: preset.epdgIps,
+      );
       if (addrs.isEmpty) {
         final hint = CloudPresetsService.lastDnsHint;
         throw StateError(hint.isNotEmpty ? hint : '无法解析 ePDG 地址 (${preset.epdg})');
@@ -263,11 +381,21 @@ class VoWiFiController extends ChangeNotifier {
         onSmsReceived: _onInboundSms,
         onIncomingCall: (caller) {
           activeCallPeer = caller;
+          unawaited(_platform.updateForegroundCallState(
+            inCall: false,
+            peer: caller,
+            incoming: true,
+          ));
           notifyListeners();
         },
         onCallStateChanged: (st) {
           callActive = st == 'calling' || st == 'active';
           if (!callActive) activeCallPeer = '';
+          unawaited(_platform.updateForegroundCallState(
+            inCall: callActive,
+            peer: activeCallPeer,
+            incoming: false,
+          ));
           notifyListeners();
         },
       );
@@ -296,11 +424,22 @@ class VoWiFiController extends ChangeNotifier {
       voWiFiStage = VoWiFiStage.registered;
       voWiFiStep = 6;
       voWiFiStatusText = 'Vo-WiFi 已注册';
+      await _platform.startForegroundService(
+        carrier: preset.name,
+        status: 'Vo-WiFi 已注册',
+      );
+    } on UsimAccessDeniedException catch (e) {
+      voWiFiStage = VoWiFiStage.error;
+      voWiFiStep = 0;
+      voWiFiStatusText = 'USIM 鉴权被拒 (${e.code})';
+      SessionLogger.append('VoWiFi', 'USIM 鉴权被拒: $e');
+      await _platform.stopForegroundService();
     } catch (e) {
       voWiFiStage = VoWiFiStage.error;
       voWiFiStep = 0;
       voWiFiStatusText = '连接失败: $e';
       SessionLogger.append('VoWiFi', '连接失败: $e');
+      await _platform.stopForegroundService();
     }
     notifyListeners();
   }
@@ -315,6 +454,8 @@ class VoWiFiController extends ChangeNotifier {
     voWiFiStep = 0;
     voWiFiStatusText = '已读卡，可以开启';
     callActive = false;
+    activeCallPeer = '';
+    await _platform.stopForegroundService();
     notifyListeners();
   }
 
@@ -341,6 +482,11 @@ class VoWiFiController extends ChangeNotifier {
   Future<bool> startCall(String number) async {
     DialGuard.assertAllowed(number);
     activeCallPeer = number;
+    unawaited(_platform.updateForegroundCallState(
+      inCall: true,
+      peer: number,
+      incoming: false,
+    ));
     final ok = await _sip?.startCall(number) ?? false;
     callHistory = [
       CallRecord(
@@ -360,11 +506,13 @@ class VoWiFiController extends ChangeNotifier {
 
   Future<void> hangupCall() async {
     await _sip?.hangup();
+    await _platform.updateForegroundCallState(inCall: false, peer: '', incoming: false);
   }
 
   void toggleMute() {
     callMuted = !callMuted;
     _sip?.rtp.setMute(callMuted);
+    unawaited(_platform.audioSetMute(callMuted));
     notifyListeners();
   }
 
@@ -383,6 +531,11 @@ class VoWiFiController extends ChangeNotifier {
     messages = [msg, ...messages];
     LocalStores.saveSms(messages);
     SmsForwarderService.dispatch(msg);
+    unawaited(_platform.notifyIncomingSms(
+      sender: msg.sender,
+      body: msg.body,
+      carrier: msg.cardLabel,
+    ));
     notifyListeners();
   }
 

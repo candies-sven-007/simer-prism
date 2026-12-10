@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 
+import 'prism/prism_hct.dart';
+import 'prism/prism_theme.dart';
+
 class SimerPalette {
   final bool dark;
   final Color bg;
@@ -58,6 +61,46 @@ class SimerPalette {
     required this.pillFill,
     required this.pillStroke,
   });
+
+  /// Compatibility bridge deriving legacy [SimerPalette] tokens from [PrismThemeData].
+  factory SimerPalette.fromPrism(PrismThemeData theme) =>
+      SimerPalette.fromPrismColors(theme.colors);
+
+  /// Compatibility bridge deriving legacy [SimerPalette] tokens from [PrismColorScheme].
+  factory SimerPalette.fromPrismColors(PrismColorScheme c) {
+    final dark = c.isDark;
+    final sidebarBg = Color.lerp(c.surface, c.surfaceCard, dark ? 0.35 : 0.45)!;
+    final hoverBg = Color.lerp(c.surfaceCard, c.onSurface, dark ? 0.08 : 0.05)!;
+    return SimerPalette(
+      dark: dark,
+      bg: c.surface,
+      sidebarBg: sidebarBg,
+      hoverBg: hoverBg,
+      card: c.surfaceCard,
+      cardStroke: c.outline,
+      divider: c.divider,
+      surface2: c.surfaceElevated,
+      inputBg: c.surfaceInset,
+      activeCardBg: c.primarySoft,
+      activeCardBorder: c.primary,
+      text: c.onSurface,
+      sub: c.onSurfaceSub,
+      muted: c.onSurfaceMuted,
+      inactiveIcon: c.onSurfaceSub,
+      accent: c.primary,
+      accentSoft: c.primarySoft,
+      green: c.success,
+      greenSoft: c.successSoft,
+      greenText: c.success,
+      amber: c.warning,
+      amberSoft: c.warningSoft,
+      red: c.error,
+      redSoft: c.errorSoft,
+      track: c.surfaceInset,
+      pillFill: c.surfaceElevated,
+      pillStroke: c.outline,
+    );
+  }
 
   factory SimerPalette.of(bool dark) => dark
       ? const SimerPalette(

@@ -1,14 +1,24 @@
 import 'dart:io';
+import 'dart:math';
+
 import '../native/simer_ffi.dart';
 
 class AppPaths {
   AppPaths._();
 
   static Directory? _overrideBaseDir;
+  static String? _cachedDid;
 
-  static void setTestBaseDir(Directory dir) {
-    _overrideBaseDir = dir;
+  /// Sets the application data base directory (used by Android `getFilesDir()` init and tests).
+  static void setBaseDir(Directory dir) {
+    if (_overrideBaseDir?.path != dir.path) {
+      _overrideBaseDir = dir;
+      _cachedDid = null;
+    }
   }
+
+  /// Backward-compatible test helper forwarding to [setBaseDir].
+  static void setTestBaseDir(Directory dir) => setBaseDir(dir);
 
   static Directory get baseDir {
     if (_overrideBaseDir != null) {
@@ -39,8 +49,6 @@ class AppPaths {
 
   static File file(String name) => File('${baseDir.path}${Platform.pathSeparator}$name');
 
-  static String? _cachedDid;
-
   static String getOrCreateDeviceId() {
     if (_cachedDid != null && _cachedDid!.length >= 16) return _cachedDid!;
     final f = file('device_id.txt');
@@ -51,7 +59,13 @@ class AppPaths {
         return raw;
       }
     }
-    final rnd = SimerFfi.instance.randomBytes(8);
+    List<int> rnd;
+    try {
+      rnd = SimerFfi.instance.randomBytes(8);
+    } catch (_) {
+      final rng = Random.secure();
+      rnd = List<int>.generate(8, (_) => rng.nextInt(256));
+    }
     final hex = rnd.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     f.writeAsStringSync(hex);
     _cachedDid = hex;
