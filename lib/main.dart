@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'core/models.dart';
+import 'native/simer_platform.dart';
 import 'services/cloud_presets.dart';
 import 'services/country_data.dart';
 import 'ui/prism/prism_dock.dart';
@@ -19,6 +20,12 @@ import 'vowifi/vowifi_controller.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await SimerCountryData.ensureLoaded();
+  // Set the real app files dir before runApp: UiPrefsStore.load() runs
+  // synchronously in _SimerAppState.initState and needs AppPaths to resolve.
+  // On Android there is no LOCALAPPDATA and the working directory (/) is
+  // not writable, so without this the first frame never builds (white screen).
+  // init() is idempotent; VoWiFiController.init() calling it again is a no-op.
+  await SimerPlatform.instance.init();
   runApp(const SimerApp());
 }
 
